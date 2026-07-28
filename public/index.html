@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Local YouTube channel comment scanner and search." />
+    <title>YT Comment Search</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">YT</span>
+          <div>
+            <h1>YT Comment Search</h1>
+            <p id="status-line">Loading local index...</p>
+          </div>
+        </div>
+        <div class="status-grid" aria-live="polite">
+          <span><b id="stat-channels">0</b><small>channels</small></span>
+          <span><b id="stat-videos">0</b><small>videos</small></span>
+          <span><b id="stat-comments">0</b><small>comments</small></span>
+          <span><b id="stat-matches">0</b><small>matches</small></span>
+        </div>
+      </header>
+
+      <section class="account-panel">
+        <form id="auth-form" class="auth-form">
+          <input id="auth-username" name="username" type="text" autocomplete="username" placeholder="Username" />
+          <input id="auth-password" name="password" type="password" autocomplete="current-password" placeholder="Password" />
+          <button id="login-button" type="submit">Sign In</button>
+          <button id="register-button" type="button" class="ghost">Create Account</button>
+        </form>
+        <div id="sso-buttons" class="sso-buttons" hidden>
+          <a id="google-signin" class="sso-button google" href="/api/auth/google/start">Sign in with Google</a>
+          <a id="apple-signin" class="sso-button apple" href="/api/auth/apple/start">Sign in with Apple</a>
+        </div>
+        <div id="user-panel" class="user-panel" hidden>
+          <b id="user-name"></b>
+          <button id="logout-button" type="button" class="ghost">Sign Out</button>
+        </div>
+      </section>
+
+      <section class="layout">
+        <aside class="setup">
+          <section class="tool-panel">
+            <div class="panel-head">
+              <h2>Archive Sync</h2>
+              <span id="api-key-state" class="pill">Checking key</span>
+            </div>
+            <form id="scan-form" class="stack">
+              <label>
+                <span>Channels</span>
+                <textarea id="channel-text" name="channelText" rows="6" placeholder="@Yubico"></textarea>
+              </label>
+              <div id="term-set-controls" class="term-set-controls" hidden>
+                <select id="term-set-select" aria-label="Match set"></select>
+                <input id="term-set-name" type="text" placeholder="Match set name" />
+                <select id="term-set-mode" aria-label="Match logic">
+                  <option value="any">Any term</option>
+                  <option value="all">All terms</option>
+                </select>
+                <button id="show-term-set-button" type="button" class="ghost">Show Set</button>
+                <button id="save-term-set-button" type="button" class="ghost">Save Set</button>
+                <button id="new-term-set-button" type="button" class="ghost">New Set</button>
+              </div>
+              <label>
+                <span>Optional matches</span>
+                <textarea id="term-text" name="termText" rows="5" placeholder="csr&#10;certificate signing request"></textarea>
+              </label>
+              <div id="optional-match-list" class="match-chip-list" aria-label="Saved optional matches"></div>
+              <div class="form-grid">
+                <label>
+                  <span>Videos/channel</span>
+                  <input name="maxVideosPerChannel" type="number" min="0" value="0" title="0 means all available" />
+                </label>
+                <label>
+                  <span>Comments/video</span>
+                  <input name="maxCommentsPerVideo" type="number" min="0" value="0" title="0 means all available" />
+                </label>
+              </div>
+              <label class="check-row">
+                <input name="regexMode" type="checkbox" />
+                <span>Regex matching</span>
+              </label>
+              <button id="scan-button" type="submit">Sync Archive</button>
+            </form>
+            <div class="archive-channel-manager">
+              <div class="panel-head compact-head">
+                <h2>Archive Channels</h2>
+                <span id="archive-channel-count" class="pill">0 saved</span>
+              </div>
+              <form id="channel-form" class="stack">
+                <label>
+                  <span>Add channels</span>
+                  <textarea id="archive-channel-input" name="input" rows="3" placeholder="Channel URL or @handle"></textarea>
+                </label>
+                <button type="submit">Add Channels</button>
+              </form>
+              <ol id="channel-list" class="mini-list archive-channel-list"></ol>
+            </div>
+            <div id="job-panel" class="job-panel" hidden>
+              <div class="progress-dot" aria-hidden="true"></div>
+              <div>
+                <b id="job-state">Starting</b>
+                <small id="job-message"></small>
+              </div>
+            </div>
+          </section>
+
+          <section class="tool-panel">
+            <div class="panel-head">
+              <h2>Backfill</h2>
+              <span id="backfill-state" class="pill">Idle</span>
+            </div>
+            <form id="backfill-form" class="stack">
+              <label class="check-row">
+                <input id="backfill-enabled" name="enabled" type="checkbox" />
+                <span>Daily safe backfill</span>
+              </label>
+              <div class="form-grid">
+                <label>
+                  <span>UTC time</span>
+                  <input id="backfill-time" name="timeUtc" type="time" value="09:00" />
+                </label>
+                <label>
+                  <span>Quota budget</span>
+                  <input id="backfill-quota" name="maxQuotaUnits" type="number" min="1" max="10000" value="7500" />
+                </label>
+                <label>
+                  <span>Delay ms</span>
+                  <input id="backfill-delay" name="requestDelayMs" type="number" min="0" max="10000" value="250" />
+                </label>
+                <label>
+                  <span>Videos/channel</span>
+                  <input id="backfill-videos" name="maxVideosPerChannel" type="number" min="0" value="0" />
+                </label>
+                <label>
+                  <span>Comments/video</span>
+                  <input id="backfill-comments" name="maxCommentsPerVideo" type="number" min="0" value="0" />
+                </label>
+              </div>
+              <div class="button-row">
+                <button id="backfill-button" type="button">Backfill All Channels</button>
+                <button id="save-backfill-button" type="submit" class="ghost">Save Daily</button>
+                <button id="reset-backfill-button" type="button" class="ghost">Reset Quota</button>
+              </div>
+            </form>
+            <div id="backfill-panel" class="job-panel" hidden>
+              <div class="progress-dot" aria-hidden="true"></div>
+              <div>
+                <b id="backfill-job-state">Starting</b>
+                <small id="backfill-message"></small>
+              </div>
+            </div>
+          </section>
+
+          <section class="tool-panel">
+            <h2>Saved Matches</h2>
+            <form id="term-form" class="inline-form">
+              <input name="term" type="text" placeholder="Word, phrase, or regex" />
+              <button type="submit">Add</button>
+            </form>
+            <ol id="term-list" class="mini-list"></ol>
+          </section>
+        </aside>
+
+        <section class="workspace">
+          <section class="tool-panel search-panel">
+            <div class="panel-head">
+              <h2>Local Search</h2>
+              <button id="refresh-button" type="button" class="ghost">Refresh</button>
+            </div>
+            <form id="search-form" class="search-row">
+              <input id="search-query" name="q" type="search" placeholder="Search cached comments" required />
+              <label class="check-row compact">
+                <input id="search-regex" type="checkbox" />
+                <span>Regex</span>
+              </label>
+              <button type="submit">Search</button>
+            </form>
+          </section>
+
+          <section class="tool-panel">
+            <div class="panel-head">
+              <h2 id="results-title">Recent Matches</h2>
+              <span id="result-count" class="muted">0 shown</span>
+            </div>
+            <div id="results" class="results"></div>
+          </section>
+
+          <section class="tool-panel">
+            <div class="panel-head">
+              <h2>Recent Runs</h2>
+            </div>
+            <ol id="run-list" class="run-list"></ol>
+          </section>
+
+          <section class="tool-panel">
+            <div class="panel-head">
+              <h2>Debug Logs</h2>
+              <button id="refresh-logs-button" type="button" class="ghost">Refresh Logs</button>
+            </div>
+            <pre id="log-list" class="log-list">Loading logs...</pre>
+          </section>
+        </section>
+      </section>
+    </main>
+
+    <template id="result-template">
+      <article class="result">
+        <div class="result-meta">
+          <span class="term"></span>
+          <span class="date"></span>
+        </div>
+        <a class="result-title" target="_blank" rel="noopener"></a>
+        <p class="comment"></p>
+        <p class="byline"></p>
+      </article>
+    </template>
+
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

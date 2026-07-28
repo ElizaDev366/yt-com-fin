@@ -1,0 +1,1169 @@
+import crypto from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+
+import { DATA_DIR, DB_PATH } from "./config.js";
+import { compileMatchers, findTermMatches, ftsQuery, parseSearchTokens } from "./query.js";
+import { commentUrl, ensureDir, makeExcerpt, nowIso, stableId } from "./utils.js";
+
+ensureDir(DATA_DIR);
+
+const db = new DatabaseSync(DB_PATH);
+db.exec("PRAGMA busy_timeout=5000");
+db.exec("PRAGMA foreign_keys=ON");
+
+export function initDb() {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS watch_channels (
+      input TEXT PRIMARY KEY,
+      label TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS watch_terms (
+      term TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS channels (
+      id TEXT PRIMARY KEY,
+      input TEXT,
+      title TEXT,
+      handle TEXT,
+      uploads_playlist_id TEXT,
+      thumbnail_url TEXT,
+      source TEXT NOT NULL DEFAULT 'api',
+      last_scanned_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS videos (
+      id TEXT PRIMARY KEY,
+      channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+      title TEXT,
+      url TEXT NOT NULL,
+      published_at TEXT,
+      last_comment_scan_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS videos_channel_id ON videos(channel_id);
+    CREATE INDEX IF NOT EXISTS videos_last_comment_scan_at ON videos(last_comment_scan_at);
+
+    CREATE TABLE IF NOT EXISTS comments (
+      id TEXT PRIMARY KEY,
+      video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+      channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+      author TEXT,
+      author_channel_url TEXT,
+      text TEXT NOT NULL,
+      like_count INTEGER NOT NULL DEFAULT 0,
+      published_at TEXT,
+      updated_at TEXT,
+      parent_id TEXT,
+      source TEXT NOT NULL DEFAULT 'api',
+      fetched_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS comments_video_id ON comments(video_id);
+    CREATE INDEX IF NOT EXISTS comments_channel_id ON comments(channel_id);
+    CREATE INDEX IF NOT EXISTS comments_published_at ON comments(published_at);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS comment_fts USING fts5(
+      text,
+      comment_id UNINDEXED,
+      video_id UNINDEXED,
+      channel_id UNINDEXED,
+      tokenize='unicode61 remove_diacritics 2'
+    );
+
+    CREATE TABLE IF NOT EXISTS search_runs (
+      id TEXT PRIMARY KEY,
+      started_at TEXT NOT NULL,
+      completed_at TEXT,
+      status TEXT NOT NULL,
+      source TEXT NOT NULL,
+      regex_mode INTEGER NOT NULL DEFAULT 0,
+      terms_json TEXT NOT NULL,
+      channel_inputs_json TEXT NOT NULL,
+      max_videos_per_channel INTEGER NOT NULL,
+      max_comments_per_video INTEGER NOT NULL,
+      message TEXT,
+      videos_scanned INTEGER NOT NULL DEFAULT 0,
+      comments_scanned INTEGER NOT NULL DEFAULT 0,
+      matches_found INTEGER NOT NULL DEFAULT 0,
+      quota_units INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS matches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL REFERENCES search_runs(id) ON DELETE CASCADE,
+      comment_id TEXT NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+      term TEXT NOT NULL,
+      matched_text TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(run_id, comment_id, term)
+    );
+    CREATE INDEX IF NOT EXISTS matches_run_id ON matches(run_id);
+    CREATE INDEX IF NOT EXISTS matches_comment_id ON matches(comment_id);
+
+    CREATE TABLE IF NOT EXISTS video_matches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL REFERENCES search_runs(id) ON DELETE CASCADE,
+      video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+      term TEXT NOT NULL,
+      matched_text TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(run_id, video_id, term)
+    );
+    CREATE INDEX IF NOT EXISTS video_matches_run_id ON video_matches(run_id);
+    CREATE INDEX IF NOT EXISTS video_matches_video_id ON video_matches(video_id);
+    CREATE INDEX IF NOT EXISTS video_matches_term ON video_matches(term);
+
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      password_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS sessions_user_id ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS sessions_expires_at ON sessions(expires_at);
+
+    CREATE TABLE IF NOT EXISTS oauth_identities (
+      provider TEXT NOT NULL,
+      provider_user_id TEXT NOT NULL,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      email TEXT,
+      name TEXT,
+      picture_url TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (provider, provider_user_id),
+      UNIQUE(user_id, provider)
+    );
+    CREATE INDEX IF NOT EXISTS oauth_identities_user_id ON oauth_identities(user_id);
+
+    CREATE TABLE IF NOT EXISTS term_sets (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      match_mode TEXT NOT NULL DEFAULT 'any',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(user_id, name)
+    );
+    CREATE INDEX IF NOT EXISTS term_sets_user_id ON term_sets(user_id);
+
+    CREATE TABLE IF NOT EXISTS term_set_terms (
+      term_set_id TEXT NOT NULL REFERENCES term_sets(id) ON DELETE CASCADE,
+      term TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (term_set_id, term)
+    );
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  migrateSearchRuns();
+  migrateVideos();
+}
+
+export function getDb() {
+  return db;
+}
+
+export function closeDb() {
+  db.close();
+}
+
+function columnExists(table, column) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column);
+}
+
+function migrateSearchRuns() {
+  if (!columnExists("search_runs", "user_id")) {
+    db.exec("ALTER TABLE search_runs ADD COLUMN user_id TEXT");
+  }
+  if (!columnExists("search_runs", "term_set_id")) {
+    db.exec("ALTER TABLE search_runs ADD COLUMN term_set_id TEXT");
+  }
+  if (!columnExists("search_runs", "match_mode")) {
+    db.exec("ALTER TABLE search_runs ADD COLUMN match_mode TEXT NOT NULL DEFAULT 'any'");
+  }
+}
+
+function migrateVideos() {
+  if (!columnExists("videos", "comment_sync_cursor")) {
+    db.exec("ALTER TABLE videos ADD COLUMN comment_sync_cursor TEXT");
+  }
+}
+
+function normalizeUsername(username) {
+  const clean = String(username || "").trim();
+  if (!/^[A-Za-z0-9_.-]{3,40}$/.test(clean)) {
+    throw new Error("Usernames must be 3-40 letters, numbers, dots, dashes, or underscores.");
+  }
+  return clean;
+}
+
+function normalizePassword(password) {
+  const clean = String(password || "");
+  if (clean.length < 8) throw new Error("Passwords must be at least 8 characters.");
+  return clean;
+}
+
+function normalizeMatchMode(value) {
+  return value === "all" ? "all" : "any";
+}
+
+function normalizeSetName(name) {
+  const clean = String(name || "").trim();
+  if (!clean) throw new Error("Match set name is required.");
+  if (clean.length > 80) throw new Error("Match set names are limited to 80 characters.");
+  return clean;
+}
+
+function uniqueTerms(terms = []) {
+  return [
+    ...new Set(
+      terms
+        .map((term) => String(term || "").trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+function sessionHash(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const iterations = 310000;
+  const hash = crypto.pbkdf2Sync(normalizePassword(password), salt, iterations, 32, "sha256").toString("hex");
+  return `pbkdf2_sha256:${iterations}:${salt}:${hash}`;
+}
+
+function verifyPassword(password, storedHash) {
+  const [scheme, iterationsText, salt, expectedHash] = String(storedHash || "").split(":");
+  if (scheme !== "pbkdf2_sha256" || !iterationsText || !salt || !expectedHash) return false;
+  const actual = crypto
+    .pbkdf2Sync(String(password || ""), salt, Number(iterationsText), 32, "sha256")
+    .toString("hex");
+  const expectedBuffer = Buffer.from(expectedHash, "hex");
+  const actualBuffer = Buffer.from(actual, "hex");
+  return expectedBuffer.length === actualBuffer.length && crypto.timingSafeEqual(expectedBuffer, actualBuffer);
+}
+
+function publicUser(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    username: row.username,
+    created_at: row.created_at,
+  };
+}
+
+function seedDefaultTermSet(userId) {
+  const existingTerms = listWatchTerms({ enabledOnly: true }).map((term) => term.term);
+  createTermSet(userId, {
+    name: "Default matches",
+    matchMode: "any",
+    terms: existingTerms,
+  });
+}
+
+function ssoPasswordHash(provider) {
+  return `oauth:${provider}:${crypto.randomUUID()}`;
+}
+
+function oauthUsername(profile) {
+  const source = profile.email?.split("@")[0] || profile.name || `${profile.provider}-user`;
+  let clean = String(source)
+    .normalize("NFKD")
+    .replace(/[^A-Za-z0-9_.-]+/g, "-")
+    .replace(/^[_.-]+|[_.-]+$/g, "")
+    .slice(0, 40);
+  if (clean.length < 3) clean = `${profile.provider}-${clean || "user"}`;
+  if (clean.length > 40) clean = clean.slice(0, 40).replace(/[_.-]+$/g, "");
+  return normalizeUsername(clean);
+}
+
+function usernameTaken(username) {
+  return Boolean(db.prepare("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE").get(username));
+}
+
+function uniqueOauthUsername(profile) {
+  const base = oauthUsername(profile);
+  if (!usernameTaken(base)) return base;
+  for (let index = 2; index < 10000; index += 1) {
+    const suffix = `-${index}`;
+    const candidate = `${base.slice(0, 40 - suffix.length)}${suffix}`;
+    if (!usernameTaken(candidate)) return candidate;
+  }
+  throw new Error("Could not create a unique SSO username.");
+}
+
+const DEFAULT_BACKFILL_SETTINGS = {
+  enabled: false,
+  timeUtc: "09:00",
+  maxQuotaUnits: 7500,
+  requestDelayMs: 250,
+  maxVideosPerChannel: 0,
+  maxCommentsPerVideo: 0,
+  lastStartedAt: "",
+  lastCompletedAt: "",
+  lastRunId: "",
+  lastStatus: "",
+  lastMessage: "",
+  nextChannelIndex: 0,
+};
+
+function readJsonSetting(key, fallback) {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key);
+  if (!row) return fallback;
+  try {
+    return { ...fallback, ...JSON.parse(row.value) };
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonSetting(key, value) {
+  db.prepare(`
+    INSERT INTO app_settings (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      value = excluded.value,
+      updated_at = excluded.updated_at
+  `).run(key, JSON.stringify(value), nowIso());
+}
+
+function normalizeBackfillSettings(patch = {}) {
+  return {
+    enabled: Boolean(patch.enabled),
+    timeUtc: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(patch.timeUtc || ""))
+      ? patch.timeUtc
+      : DEFAULT_BACKFILL_SETTINGS.timeUtc,
+    maxQuotaUnits: Math.max(1, Math.min(Number(patch.maxQuotaUnits) || DEFAULT_BACKFILL_SETTINGS.maxQuotaUnits, 10000)),
+    requestDelayMs: Math.max(0, Math.min(Number(patch.requestDelayMs) || 0, 10000)),
+    maxVideosPerChannel: Math.max(0, Math.floor(Number(patch.maxVideosPerChannel) || 0)),
+    maxCommentsPerVideo: Math.max(0, Math.floor(Number(patch.maxCommentsPerVideo) || 0)),
+    lastStartedAt: String(patch.lastStartedAt || ""),
+    lastCompletedAt: String(patch.lastCompletedAt || ""),
+    lastRunId: String(patch.lastRunId || ""),
+    lastStatus: String(patch.lastStatus || ""),
+    lastMessage: String(patch.lastMessage || ""),
+    nextChannelIndex: Math.max(0, Math.floor(Number(patch.nextChannelIndex) || 0)),
+  };
+}
+
+export function getBackfillSettings() {
+  return normalizeBackfillSettings(readJsonSetting("backfill", DEFAULT_BACKFILL_SETTINGS));
+}
+
+export function updateBackfillSettings(patch = {}) {
+  const current = getBackfillSettings();
+  const next = normalizeBackfillSettings({ ...current, ...patch });
+  writeJsonSetting("backfill", next);
+  return next;
+}
+
+export function saveWatchChannel(input, label = "") {
+  const cleanInput = String(input || "").trim();
+  if (!cleanInput) throw new Error("Channel input is required.");
+  const timestamp = nowIso();
+  db.prepare(`
+    INSERT INTO watch_channels (input, label, enabled, created_at, updated_at)
+    VALUES (?, ?, 1, ?, ?)
+    ON CONFLICT(input) DO UPDATE SET
+      label = COALESCE(NULLIF(excluded.label, ''), watch_channels.label),
+      enabled = 1,
+      updated_at = excluded.updated_at
+  `).run(cleanInput, String(label || "").trim(), timestamp, timestamp);
+  return db.prepare("SELECT * FROM watch_channels WHERE input = ?").get(cleanInput);
+}
+
+export function listWatchChannels({ enabledOnly = false } = {}) {
+  return db
+    .prepare(`
+      SELECT * FROM watch_channels
+      ${enabledOnly ? "WHERE enabled = 1" : ""}
+      ORDER BY updated_at DESC, input
+    `)
+    .all();
+}
+
+export function deleteWatchChannel(input) {
+  db.prepare("DELETE FROM watch_channels WHERE input = ?").run(input);
+}
+
+export function saveWatchTerm(term) {
+  const cleanTerm = String(term || "").trim();
+  if (!cleanTerm) throw new Error("Term is required.");
+  const timestamp = nowIso();
+  db.prepare(`
+    INSERT INTO watch_terms (term, enabled, created_at, updated_at)
+    VALUES (?, 1, ?, ?)
+    ON CONFLICT(term) DO UPDATE SET
+      enabled = 1,
+      updated_at = excluded.updated_at
+  `).run(cleanTerm, timestamp, timestamp);
+  return db.prepare("SELECT * FROM watch_terms WHERE term = ?").get(cleanTerm);
+}
+
+export function listWatchTerms({ enabledOnly = false } = {}) {
+  return db
+    .prepare(`
+      SELECT * FROM watch_terms
+      ${enabledOnly ? "WHERE enabled = 1" : ""}
+      ORDER BY updated_at DESC, term
+    `)
+    .all();
+}
+
+export function deleteWatchTerm(term) {
+  db.prepare("DELETE FROM watch_terms WHERE term = ?").run(term);
+}
+
+export function userCount() {
+  return db.prepare("SELECT count(*) AS count FROM users").get().count;
+}
+
+export function createUser(username, password) {
+  const cleanUsername = normalizeUsername(username);
+  const timestamp = nowIso();
+  const id = crypto.randomUUID();
+  try {
+    db.prepare(`
+      INSERT INTO users (id, username, password_hash, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(id, cleanUsername, hashPassword(password), timestamp, timestamp);
+  } catch (error) {
+    if (String(error.message || "").includes("UNIQUE")) {
+      throw new Error("That username is already taken.");
+    }
+    throw error;
+  }
+
+  seedDefaultTermSet(id);
+  return publicUser(db.prepare("SELECT * FROM users WHERE id = ?").get(id));
+}
+
+export function authenticateUser(username, password) {
+  const cleanUsername = normalizeUsername(username);
+  const row = db.prepare("SELECT * FROM users WHERE username = ? COLLATE NOCASE").get(cleanUsername);
+  if (!row || !verifyPassword(password, row.password_hash)) {
+    throw new Error("Invalid username or password.");
+  }
+  return publicUser(row);
+}
+
+export function findOrCreateOAuthUser(profile, { linkUserId = "" } = {}) {
+  const provider = String(profile.provider || "").trim();
+  const providerUserId = String(profile.providerUserId || "").trim();
+  if (!provider || !providerUserId) throw new Error("SSO profile is missing provider identity.");
+
+  const timestamp = nowIso();
+  const existing = db.prepare(`
+    SELECT u.*
+    FROM oauth_identities oi
+    JOIN users u ON u.id = oi.user_id
+    WHERE oi.provider = ? AND oi.provider_user_id = ?
+  `).get(provider, providerUserId);
+
+  if (existing) {
+    if (linkUserId && existing.id !== linkUserId) {
+      throw new Error(`That ${profile.providerLabel || provider} sign-in is already linked to another user.`);
+    }
+    db.prepare(`
+      UPDATE oauth_identities
+      SET email = ?, name = ?, picture_url = ?, updated_at = ?
+      WHERE provider = ? AND provider_user_id = ?
+    `).run(profile.email || null, profile.name || null, profile.pictureUrl || null, timestamp, provider, providerUserId);
+    return publicUser(existing);
+  }
+
+  const linkedUser = linkUserId
+    ? db.prepare("SELECT * FROM users WHERE id = ?").get(linkUserId)
+    : null;
+  if (linkUserId && !linkedUser) throw new Error("Signed-in user no longer exists.");
+
+  const userId = linkedUser?.id || crypto.randomUUID();
+  const username = linkedUser?.username || uniqueOauthUsername(profile);
+
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    if (!linkedUser) {
+      db.prepare(`
+        INSERT INTO users (id, username, password_hash, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(userId, username, ssoPasswordHash(provider), timestamp, timestamp);
+      seedDefaultTermSet(userId);
+    }
+    db.prepare(`
+      INSERT INTO oauth_identities (
+        provider, provider_user_id, user_id, email, name, picture_url, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      provider,
+      providerUserId,
+      userId,
+      profile.email || null,
+      profile.name || null,
+      profile.pictureUrl || null,
+      timestamp,
+      timestamp,
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    if (String(error.message || "").includes("UNIQUE")) {
+      throw new Error(`This user already has a ${profile.providerLabel || provider} sign-in linked.`);
+    }
+    throw error;
+  }
+
+  return publicUser(db.prepare("SELECT * FROM users WHERE id = ?").get(userId));
+}
+
+export function createSession(userId, ttlMs = 1000 * 60 * 60 * 24 * 30) {
+  const token = crypto.randomBytes(32).toString("base64url");
+  const timestamp = nowIso();
+  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+  db.prepare(`
+    INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
+    VALUES (?, ?, ?, ?)
+  `).run(sessionHash(token), userId, expiresAt, timestamp);
+  return { token, expiresAt };
+}
+
+export function getUserBySessionToken(token) {
+  if (!token) return null;
+  const timestamp = nowIso();
+  db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(timestamp);
+  const row = db.prepare(`
+    SELECT u.*
+    FROM sessions s
+    JOIN users u ON u.id = s.user_id
+    WHERE s.token_hash = ? AND s.expires_at > ?
+  `).get(sessionHash(token), timestamp);
+  return publicUser(row);
+}
+
+export function deleteSession(token) {
+  if (!token) return;
+  db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(sessionHash(token));
+}
+
+function termSetFromRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    name: row.name,
+    match_mode: row.match_mode,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    terms: listTermSetTerms(row.id),
+  };
+}
+
+export function createTermSet(userId, { name, matchMode = "any", terms = [] } = {}) {
+  const timestamp = nowIso();
+  const id = crypto.randomUUID();
+  const cleanName = normalizeSetName(name);
+  const cleanMode = normalizeMatchMode(matchMode);
+  try {
+    db.prepare(`
+      INSERT INTO term_sets (id, user_id, name, match_mode, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(id, userId, cleanName, cleanMode, timestamp, timestamp);
+  } catch (error) {
+    if (String(error.message || "").includes("UNIQUE")) {
+      throw new Error("You already have a match set with that name.");
+    }
+    throw error;
+  }
+
+  for (const term of uniqueTerms(terms)) saveTermSetTerm(userId, id, term);
+  return getTermSet(userId, id);
+}
+
+export function getTermSet(userId, setId) {
+  const row = db.prepare("SELECT * FROM term_sets WHERE id = ? AND user_id = ?").get(setId, userId);
+  return termSetFromRow(row);
+}
+
+export function ensureDefaultTermSet(userId) {
+  const existing = db
+    .prepare("SELECT * FROM term_sets WHERE user_id = ? ORDER BY updated_at DESC, name LIMIT 1")
+    .get(userId);
+  if (existing) return termSetFromRow(existing);
+  return createTermSet(userId, { name: "Default matches", matchMode: "any", terms: [] });
+}
+
+export function listTermSets(userId) {
+  const rows = db
+    .prepare("SELECT * FROM term_sets WHERE user_id = ? ORDER BY updated_at DESC, name")
+    .all(userId);
+  if (!rows.length) return [ensureDefaultTermSet(userId)];
+  return rows.map(termSetFromRow);
+}
+
+export function updateTermSet(userId, setId, { name, matchMode, terms } = {}) {
+  const existing = getTermSet(userId, setId);
+  if (!existing) throw new Error("Match set not found.");
+  const timestamp = nowIso();
+  const nextName = name === undefined ? existing.name : normalizeSetName(name);
+  const nextMode = matchMode === undefined ? existing.match_mode : normalizeMatchMode(matchMode);
+
+  try {
+    db.prepare(`
+      UPDATE term_sets
+      SET name = ?, match_mode = ?, updated_at = ?
+      WHERE id = ? AND user_id = ?
+    `).run(nextName, nextMode, timestamp, setId, userId);
+  } catch (error) {
+    if (String(error.message || "").includes("UNIQUE")) {
+      throw new Error("You already have a match set with that name.");
+    }
+    throw error;
+  }
+
+  if (terms !== undefined) {
+    db.prepare("DELETE FROM term_set_terms WHERE term_set_id = ?").run(setId);
+    for (const term of uniqueTerms(terms)) saveTermSetTerm(userId, setId, term);
+  }
+
+  return getTermSet(userId, setId);
+}
+
+export function deleteTermSet(userId, setId) {
+  db.prepare("DELETE FROM term_sets WHERE id = ? AND user_id = ?").run(setId, userId);
+  return ensureDefaultTermSet(userId);
+}
+
+export function listTermSetTerms(setId) {
+  return db
+    .prepare(`
+      SELECT term, enabled
+      FROM term_set_terms
+      WHERE term_set_id = ? AND enabled = 1
+      ORDER BY updated_at DESC, term
+    `)
+    .all(setId);
+}
+
+export function saveTermSetTerm(userId, setId, term) {
+  const set = getTermSet(userId, setId);
+  if (!set) throw new Error("Match set not found.");
+  const cleanTerm = String(term || "").trim();
+  if (!cleanTerm) throw new Error("Term is required.");
+  const timestamp = nowIso();
+  db.prepare(`
+    INSERT INTO term_set_terms (term_set_id, term, enabled, created_at, updated_at)
+    VALUES (?, ?, 1, ?, ?)
+    ON CONFLICT(term_set_id, term) DO UPDATE SET
+      enabled = 1,
+      updated_at = excluded.updated_at
+  `).run(setId, cleanTerm, timestamp, timestamp);
+  db.prepare("UPDATE term_sets SET updated_at = ? WHERE id = ?").run(timestamp, setId);
+  return db.prepare("SELECT term, enabled FROM term_set_terms WHERE term_set_id = ? AND term = ?").get(setId, cleanTerm);
+}
+
+export function deleteTermSetTerm(userId, setId, term) {
+  const set = getTermSet(userId, setId);
+  if (!set) throw new Error("Match set not found.");
+  db.prepare("DELETE FROM term_set_terms WHERE term_set_id = ? AND term = ?").run(setId, term);
+  db.prepare("UPDATE term_sets SET updated_at = ? WHERE id = ?").run(nowIso(), setId);
+}
+
+export function upsertChannel(channel) {
+  const timestamp = nowIso();
+  db.prepare(`
+    INSERT INTO channels (
+      id, input, title, handle, uploads_playlist_id, thumbnail_url, source,
+      last_scanned_at, created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      input = COALESCE(excluded.input, channels.input),
+      title = COALESCE(excluded.title, channels.title),
+      handle = COALESCE(excluded.handle, channels.handle),
+      uploads_playlist_id = COALESCE(excluded.uploads_playlist_id, channels.uploads_playlist_id),
+      thumbnail_url = COALESCE(excluded.thumbnail_url, channels.thumbnail_url),
+      source = excluded.source,
+      last_scanned_at = excluded.last_scanned_at,
+      updated_at = excluded.updated_at
+  `).run(
+    channel.id,
+    channel.input || null,
+    channel.title || null,
+    channel.handle || null,
+    channel.uploadsPlaylistId || null,
+    channel.thumbnailUrl || null,
+    channel.source || "api",
+    timestamp,
+    timestamp,
+    timestamp,
+  );
+}
+
+export function upsertVideo(video) {
+  const timestamp = nowIso();
+  db.prepare(`
+    INSERT INTO videos (
+      id, channel_id, title, url, published_at, last_comment_scan_at,
+      created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      channel_id = excluded.channel_id,
+      title = COALESCE(excluded.title, videos.title),
+      url = excluded.url,
+      published_at = COALESCE(excluded.published_at, videos.published_at),
+      last_comment_scan_at = COALESCE(excluded.last_comment_scan_at, videos.last_comment_scan_at),
+      updated_at = excluded.updated_at
+  `).run(
+    video.id,
+    video.channelId,
+    video.title || null,
+    video.url || commentUrl(video.id),
+    video.publishedAt || null,
+    video.lastCommentScanAt || null,
+    timestamp,
+    timestamp,
+  );
+}
+
+export function getVideoCommentState(videoId) {
+  const cleanVideoId = String(videoId || "").trim();
+  if (!cleanVideoId) return null;
+  return db.prepare(`
+    SELECT
+      v.id,
+      v.last_comment_scan_at,
+      v.comment_sync_cursor,
+      count(c.id) AS comment_count
+    FROM videos v
+    LEFT JOIN comments c ON c.video_id = v.id
+    WHERE v.id = ?
+    GROUP BY v.id
+  `).get(cleanVideoId) || null;
+}
+
+export function markVideoCommentScan(videoId, timestamp = nowIso()) {
+  const cleanVideoId = String(videoId || "").trim();
+  if (!cleanVideoId) return 0;
+  const result = db.prepare(`
+    UPDATE videos
+    SET last_comment_scan_at = ?, comment_sync_cursor = NULL, updated_at = ?
+    WHERE id = ?
+  `).run(timestamp, nowIso(), cleanVideoId);
+  return result.changes || 0;
+}
+
+export function updateVideoCommentCursor(videoId, cursor) {
+  const cleanVideoId = String(videoId || "").trim();
+  if (!cleanVideoId) return 0;
+  const cleanCursor = cursor ? JSON.stringify(cursor) : null;
+  const result = db.prepare(`
+    UPDATE videos
+    SET comment_sync_cursor = ?, updated_at = ?
+    WHERE id = ?
+  `).run(cleanCursor, nowIso(), cleanVideoId);
+  return result.changes || 0;
+}
+
+export function upsertComment(comment) {
+  const timestamp = nowIso();
+  db.prepare(`
+    INSERT INTO comments (
+      id, video_id, channel_id, author, author_channel_url, text, like_count,
+      published_at, updated_at, parent_id, source, fetched_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      video_id = excluded.video_id,
+      channel_id = excluded.channel_id,
+      author = excluded.author,
+      author_channel_url = excluded.author_channel_url,
+      text = excluded.text,
+      like_count = excluded.like_count,
+      published_at = excluded.published_at,
+      updated_at = excluded.updated_at,
+      parent_id = excluded.parent_id,
+      source = excluded.source,
+      fetched_at = excluded.fetched_at
+  `).run(
+    comment.id,
+    comment.videoId,
+    comment.channelId,
+    comment.author || null,
+    comment.authorChannelUrl || null,
+    comment.text,
+    Number(comment.likeCount || 0),
+    comment.publishedAt || null,
+    comment.updatedAt || null,
+    comment.parentId || null,
+    comment.source || "api",
+    timestamp,
+  );
+
+  db.prepare("DELETE FROM comment_fts WHERE comment_id = ?").run(comment.id);
+  db.prepare(`
+    INSERT INTO comment_fts (text, comment_id, video_id, channel_id)
+    VALUES (?, ?, ?, ?)
+  `).run(comment.text, comment.id, comment.videoId, comment.channelId);
+}
+
+export function deleteStaleCommentsForVideo(videoId, fetchedSince) {
+  db.prepare(`
+    DELETE FROM comment_fts
+    WHERE comment_id IN (
+      SELECT id FROM comments WHERE video_id = ? AND fetched_at < ?
+    )
+  `).run(videoId, fetchedSince);
+  const result = db.prepare(`
+    DELETE FROM comments
+    WHERE video_id = ? AND fetched_at < ?
+  `).run(videoId, fetchedSince);
+  return result.changes || 0;
+}
+
+export function startRun({
+  source = "api",
+  regexMode = false,
+  terms,
+  channelInputs,
+  maxVideosPerChannel,
+  maxCommentsPerVideo,
+  userId = null,
+  termSetId = null,
+  matchMode = "any",
+}) {
+  const id = stableId(`${nowIso()}:${JSON.stringify(channelInputs)}:${Math.random()}`);
+  db.prepare(`
+    INSERT INTO search_runs (
+      id, started_at, status, source, regex_mode, terms_json,
+      channel_inputs_json, max_videos_per_channel, max_comments_per_video,
+      message, user_id, term_set_id, match_mode
+    )
+    VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    nowIso(),
+    source,
+    regexMode ? 1 : 0,
+    JSON.stringify(terms),
+    JSON.stringify(channelInputs),
+    maxVideosPerChannel,
+    maxCommentsPerVideo,
+    "Scan started.",
+    userId,
+    termSetId,
+    normalizeMatchMode(matchMode),
+  );
+  return id;
+}
+
+export function updateRun(id, patch) {
+  const current = db.prepare("SELECT * FROM search_runs WHERE id = ?").get(id);
+  if (!current) return;
+  db.prepare(`
+    UPDATE search_runs
+    SET
+      completed_at = ?,
+      status = ?,
+      message = ?,
+      videos_scanned = ?,
+      comments_scanned = ?,
+      matches_found = ?,
+      quota_units = ?
+    WHERE id = ?
+  `).run(
+    patch.completedAt ?? current.completed_at,
+    patch.status ?? current.status,
+    patch.message ?? current.message,
+    patch.videosScanned ?? current.videos_scanned,
+    patch.commentsScanned ?? current.comments_scanned,
+    patch.matchesFound ?? current.matches_found,
+    patch.quotaUnits ?? current.quota_units,
+    id,
+  );
+}
+
+export function insertMatch(runId, commentId, term, matchedText) {
+  db.prepare(`
+    INSERT OR IGNORE INTO matches (run_id, comment_id, term, matched_text, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(runId, commentId, term, matchedText, nowIso());
+}
+
+export function insertVideoMatch(runId, videoId, term, matchedText) {
+  db.prepare(`
+    INSERT OR IGNORE INTO video_matches (run_id, video_id, term, matched_text, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(runId, videoId, term, matchedText, nowIso());
+}
+
+function rowToResult(row, terms = []) {
+  const matchScope = row.match_scope || "comment";
+  const commentId = row.comment_id || (matchScope === "comment" ? row.id : "");
+  const text = row.text || row.matched_text || row.video_title || "";
+  return {
+    comment_id: commentId,
+    video_id: row.video_id,
+    channel_id: row.channel_id,
+    channel_title: row.channel_title || "",
+    video_title: row.video_title || "",
+    author: row.author || "",
+    text,
+    excerpt: makeExcerpt(text, terms),
+    like_count: row.like_count || 0,
+    published_at: row.published_at || "",
+    result_url: commentUrl(row.video_id, commentId),
+    term: row.term || "",
+    run_id: row.run_id || "",
+    match_scope: matchScope,
+  };
+}
+
+function escapeLike(value) {
+  return String(value).replace(/[\\%_]/g, (character) => `\\${character}`);
+}
+
+function videoTitleResults(query, { regexMode = false, limit = 100 } = {}) {
+  const cleanQuery = String(query || "").trim();
+  if (!cleanQuery) return [];
+  const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
+
+  if (regexMode) {
+    const pattern = new RegExp(cleanQuery, "iu");
+    const rows = db.prepare(`
+      SELECT
+        'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
+        v.channel_id, '' AS author, v.title AS text, 0 AS like_count,
+        v.published_at, v.title AS video_title, ch.title AS channel_title
+      FROM videos v
+      JOIN channels ch ON ch.id = v.channel_id
+      ORDER BY COALESCE(v.published_at, v.updated_at) DESC
+      LIMIT 50000
+    `).all();
+    return rows
+      .filter((row) => pattern.test(row.video_title || ""))
+      .slice(0, cappedLimit)
+      .map((row) => rowToResult(row, [cleanQuery]));
+  }
+
+  const tokens = parseSearchTokens(cleanQuery);
+  if (!tokens.length) return [];
+  const conditions = tokens.map(() => "LOWER(v.title) LIKE ? ESCAPE '\\'");
+  const params = tokens.map((token) => `%${escapeLike(token).toLowerCase()}%`);
+  const rows = db.prepare(`
+    SELECT
+      'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
+      v.channel_id, '' AS author, v.title AS text, 0 AS like_count,
+      v.published_at, v.title AS video_title, ch.title AS channel_title
+    FROM videos v
+    JOIN channels ch ON ch.id = v.channel_id
+    WHERE ${conditions.join(" AND ")}
+    ORDER BY COALESCE(v.published_at, v.updated_at) DESC
+    LIMIT ?
+  `).all(...params, cappedLimit);
+  return rows.map((row) => rowToResult(row, tokens));
+}
+
+export function searchComments(query, { regexMode = false, limit = 100 } = {}) {
+  const cleanQuery = String(query || "").trim();
+  if (!cleanQuery) return [];
+  const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
+  const titleResults = videoTitleResults(cleanQuery, { regexMode, limit: cappedLimit });
+
+  if (regexMode) {
+    if (cleanQuery.length > 200) throw new Error("Regex patterns are limited to 200 characters.");
+    const pattern = new RegExp(cleanQuery, "iu");
+    const rows = db.prepare(`
+      SELECT
+        c.id, c.video_id, c.channel_id, c.author, c.text, c.like_count,
+        c.published_at, v.title AS video_title, ch.title AS channel_title
+      FROM comments c
+      JOIN videos v ON v.id = c.video_id
+      JOIN channels ch ON ch.id = c.channel_id
+      ORDER BY COALESCE(c.published_at, c.fetched_at) DESC
+      LIMIT 50000
+    `).all();
+    const commentResults = rows
+      .filter((row) => pattern.test(row.text || ""))
+      .slice(0, cappedLimit)
+      .map((row) => rowToResult(row, [cleanQuery]));
+    return [...titleResults, ...commentResults].slice(0, cappedLimit);
+  }
+
+  const tokens = parseSearchTokens(cleanQuery);
+  const rows = db.prepare(`
+    SELECT
+      f.comment_id, f.video_id, f.channel_id, c.author, c.text, c.like_count,
+      c.published_at, v.title AS video_title, ch.title AS channel_title
+    FROM comment_fts f
+    JOIN comments c ON c.id = f.comment_id
+    JOIN videos v ON v.id = f.video_id
+    JOIN channels ch ON ch.id = f.channel_id
+    WHERE comment_fts MATCH ?
+    ORDER BY rank
+    LIMIT ?
+  `).all(ftsQuery(cleanQuery), cappedLimit);
+  return [...titleResults, ...rows.map((row) => rowToResult(row, tokens))].slice(0, cappedLimit);
+}
+
+export function searchMatchSet({ terms = [], matchMode = "any", limit = 100 } = {}) {
+  const cleanTerms = uniqueTerms(terms);
+  if (!cleanTerms.length) return [];
+  const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 1000));
+  const normalizedMatchMode = normalizeMatchMode(matchMode);
+  const matchers = compileMatchers(cleanTerms);
+  const rows = db.prepare(`
+    SELECT
+      'comment' AS match_scope, c.id AS comment_id, c.video_id, c.channel_id,
+      c.author, c.text, c.like_count, c.published_at,
+      v.title AS video_title, ch.title AS channel_title
+    FROM comments c
+    JOIN videos v ON v.id = c.video_id
+    JOIN channels ch ON ch.id = c.channel_id
+    UNION ALL
+    SELECT
+      'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
+      v.channel_id, '' AS author, v.title AS text, 0 AS like_count,
+      v.published_at, v.title AS video_title, ch.title AS channel_title
+    FROM videos v
+    JOIN channels ch ON ch.id = v.channel_id
+    ORDER BY published_at DESC
+    LIMIT 50000
+  `).all();
+
+  return rows
+    .map((row) => ({ row, matchedTerms: findTermMatches(row.text || "", matchers) }))
+    .filter(({ matchedTerms }) => (
+      normalizedMatchMode === "all"
+        ? matchedTerms.length === matchers.length
+        : matchedTerms.length > 0
+    ))
+    .slice(0, cappedLimit)
+    .map(({ row, matchedTerms }) => rowToResult({
+      ...row,
+      term: matchedTerms[0],
+    }, cleanTerms));
+}
+
+export function listMatches({ runId = "", term = "", limit = 100, uniqueComments = false } = {}) {
+  const rawLimit = Number(limit);
+  const hasLimit = rawLimit !== 0;
+  const cappedLimit = Math.max(1, Math.min(rawLimit || 100, 500));
+  const conditions = [];
+  const params = [];
+
+  if (runId) {
+    conditions.push("m.run_id = ?");
+    params.push(runId);
+  }
+  if (term) {
+    conditions.push("m.term = ?");
+    params.push(term);
+  }
+
+  const whereClause = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  const limitClause = hasLimit ? "LIMIT ?" : "";
+  if (hasLimit) params.push(cappedLimit);
+
+  const commentRows = db.prepare(`
+    SELECT
+      'comment' AS match_scope, m.created_at,
+      m.run_id, m.comment_id, m.term, m.matched_text AS text,
+      c.video_id, c.channel_id, c.author, c.like_count, c.published_at,
+      v.title AS video_title, ch.title AS channel_title
+    FROM matches m
+    JOIN comments c ON c.id = m.comment_id
+    JOIN videos v ON v.id = c.video_id
+    JOIN channels ch ON ch.id = c.channel_id
+    ${whereClause}
+    ORDER BY m.created_at DESC
+    ${limitClause}
+  `).all(...params);
+  const videoRows = db.prepare(`
+    SELECT
+      'title' AS match_scope, vm.created_at,
+      vm.run_id, NULL AS comment_id, vm.term, vm.matched_text AS text,
+      v.id AS video_id, v.channel_id, '' AS author, 0 AS like_count,
+      v.published_at, v.title AS video_title, ch.title AS channel_title
+    FROM video_matches vm
+    JOIN videos v ON v.id = vm.video_id
+    JOIN channels ch ON ch.id = v.channel_id
+    ${whereClause.replaceAll("m.", "vm.")}
+    ORDER BY vm.created_at DESC
+    ${limitClause}
+  `).all(...params);
+  const rows = [...commentRows, ...videoRows]
+    .sort((left, right) => String(right.created_at || "").localeCompare(String(left.created_at || "")));
+  const limitedRows = hasLimit ? rows.slice(0, cappedLimit) : rows;
+  const results = limitedRows.map((row) => rowToResult(row, [row.term]));
+  if (!uniqueComments) return results;
+
+  const seen = new Set();
+  return results.filter((result) => {
+    const key =
+      result.match_scope === "title"
+        ? `title:${result.video_id}:${result.term}`
+        : `comment:${result.comment_id}:${result.term}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export function listRuns(limit = 20) {
+  return db
+    .prepare("SELECT * FROM search_runs ORDER BY started_at DESC LIMIT ?")
+    .all(Math.max(1, Math.min(Number(limit) || 20, 100)))
+    .map((run) => ({
+      ...run,
+      regex_mode: Boolean(run.regex_mode),
+      terms: JSON.parse(run.terms_json || "[]"),
+      channel_inputs: JSON.parse(run.channel_inputs_json || "[]"),
+    }));
+}
+
+export function stats() {
+  const one = (sql) => db.prepare(sql).get();
+  return {
+    channels: one("SELECT count(*) AS count FROM channels").count,
+    watched_channels: one("SELECT count(*) AS count FROM watch_channels").count,
+    watched_terms: one("SELECT count(*) AS count FROM watch_terms").count,
+    videos: one("SELECT count(*) AS count FROM videos").count,
+    comments: one("SELECT count(*) AS count FROM comments").count,
+    matches: one("SELECT (SELECT count(*) FROM matches) + (SELECT count(*) FROM video_matches) AS count").count,
+    runs: one("SELECT count(*) AS count FROM search_runs").count,
+  };
+}
+
+initDb();
