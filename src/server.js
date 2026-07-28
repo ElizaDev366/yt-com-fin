@@ -25,6 +25,7 @@ import {
   listTermSets,
   listWatchChannels,
   listWatchTerms,
+  quotaEstimate,
   saveWatchChannel,
   saveTermSetTerm,
   saveWatchTerm,
@@ -256,6 +257,24 @@ function numberOption(value, fallback) {
 
 function anyJobRunning() {
   return [...jobs.values()].some((job) => job.status === "running");
+}
+
+function activeQuotaRuns() {
+  return [...jobs.values()]
+    .filter((job) => job.status === "running" && job.progress?.totals)
+    .map((job) => {
+      const totals = job.progress.totals || {};
+      return {
+        id: totals.runId || job.id,
+        started_at: job.started_at,
+        status: job.status,
+        quota_units: Number(totals.quotaUnits || 0),
+        videos_scanned: Number(totals.videosScanned || 0),
+        comments_scanned: Number(totals.commentsScanned || 0),
+        matches_found: Number(totals.matchesFound || 0),
+        message: job.message || "",
+      };
+    });
 }
 
 function backfillChannelInputs() {
@@ -719,6 +738,11 @@ async function route(request, response) {
 
   if (requestUrl.pathname === "/api/stats" && request.method === "GET") {
     sendJson(response, 200, stats());
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/quota" && request.method === "GET") {
+    sendJson(response, 200, quotaEstimate(new Date(), activeQuotaRuns()));
     return;
   }
 

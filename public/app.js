@@ -273,6 +273,35 @@ async function refreshStats() {
   setStatus(`${formatNumber(stats.comments)} cached comments`);
 }
 
+function quotaState(percentUsed) {
+  if (percentUsed >= 95) return "missing";
+  if (percentUsed >= 80) return "warning";
+  return "ready";
+}
+
+function renderQuota(quota = {}) {
+  const limit = Number(quota.dailyLimitUnits || 0);
+  const used = Number(quota.usedUnits || 0);
+  const remaining = Number(quota.remainingUnits || 0);
+  const percent = Math.max(0, Math.min(Number(quota.percentUsed || 0), 100));
+  const state = quotaState(percent);
+  $("#quota-used").textContent = `${formatNumber(used)} / ${formatNumber(limit)}`;
+  $("#quota-remaining").textContent = formatNumber(remaining);
+  $("#quota-state").textContent = `${percent.toFixed(percent % 1 ? 1 : 0)}% used`;
+  $("#quota-state").dataset.state = state;
+  $("#quota-bar-fill").style.width = `${percent}%`;
+  $("#quota-bar-fill").dataset.state = state;
+  $("#quota-window").textContent = [
+    quota.quotaDate ? `${quota.quotaDate} PT day` : "",
+    quota.windowEnd ? `resets ${formatDate(quota.windowEnd)}` : "",
+    "local estimate",
+  ].filter(Boolean).join(" · ");
+}
+
+async function refreshQuota() {
+  renderQuota(await fetchJson("/api/quota"));
+}
+
 function shortLogValue(value) {
   if (value === undefined || value === null || value === "") return "";
   if (typeof value === "string") return value;
@@ -605,6 +634,7 @@ async function refreshAll() {
   await Promise.all([
     refreshConfig(),
     refreshStats(),
+    refreshQuota(),
     refreshChannels(),
     refreshRuns(),
     refreshBackfill(),
@@ -640,6 +670,7 @@ async function pollJob() {
     const job = await fetchJson(`/api/jobs/${activeJobId}`);
     setJob(job);
     await refreshLogs();
+    await refreshQuota();
     if (job.status === "running") {
       pollTimer = setTimeout(pollJob, 1200);
       return;
@@ -666,6 +697,7 @@ async function pollBackfillJob() {
     const job = await fetchJson(`/api/jobs/${activeBackfillJobId}`);
     setBackfillJob(job);
     await refreshLogs();
+    await refreshQuota();
     if (job.status === "running") {
       backfillPollTimer = setTimeout(pollBackfillJob, 1200);
       return;

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
-import { DATA_DIR, DB_PATH } from "./config.js";
+import { DATA_DIR, DB_PATH, YOUTUBE_DAILY_QUOTA_UNITS } from "./config.js";
 import { compileMatchers, findTermMatches, ftsQuery, parseSearchTokens } from "./query.js";
 import { commentUrl, ensureDir, makeExcerpt, nowIso, stableId } from "./utils.js";
 
@@ -10,6 +10,8 @@ ensureDir(DATA_DIR);
 const db = new DatabaseSync(DB_PATH);
 db.exec("PRAGMA busy_timeout=5000");
 db.exec("PRAGMA foreign_keys=ON");
+
+const YOUTUBE_QUOTA_TIME_ZONE = "America/Los_Angeles";
 
 export function initDb() {
   db.exec(`
@@ -335,6 +337,70 @@ const DEFAULT_BACKFILL_SETTINGS = {
   lastMessage: "",
   nextChannelIndex: 0,
 };
+
+function timeZoneParts(date, timeZone, includeTime = false) {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    ...(includeTime
+      ? {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hourCycle: "h23",
+        }
+      : {}),
+  });
+  const parts = Object.fromEntries(
+    formatter.formatToParts(date)
+      .filter((part) => part.type !== "literal")
+      .map((part) => [part.type, Number(part.value)]),
+  );
+  return {
+    year: parts.year,
+    month: parts.month,
+    day: parts.day,
+    hour: parts.hour || 0,
+    minute: parts.minute || 0,
+    second: parts.second || 0,
+  };
+}
+
+function offsetMinutesForTimeZone(date, timeZone) {
+  const parts = timeZoneParts(date, timeZone, true);
+  const localAsUtc = Date.UTC(
+    parts.year,
+    parts.month - 1,
+    parts.day,
+    parts.hour,
+    parts.minute,
+    parts.second,
+  );
+  return (localAsUtc - date.getTime()) / 60_000;
+}
+
+function zonedTimeToUtc({ year, month, day, hour = 0, minute = 0, second = 0 }, timeZone) {
+  const localAsUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  let utc = new Date(localAsUtc);
+  for (let index = 0; index < 2; index += 1) {
+    utc = new Date(localAsUtc - offsetMinutesForTimeZone(utc, timeZone) * 60_000);
+  }
+  return utc;
+}
+
+function quotaWindow(now = new Date()) {
+  const parts = timeZoneParts(now, YOUTUBE_QUOTA_TIME_ZONE);
+  const start = zonedTimeToUtc(parts, YOUTUBE_QUOTA_TIME_ZONE);
+  const end = zonedTimeToUtc({ ...parts, day: parts.day + 1 }, YOUTUBE_QUOTA_TIME_ZONE);
+  const quotaDate = [
+    String(parts.year).padStart(4, "0"),
+    String(parts.month).padStart(2, "0"),
+    String(parts.day).padStart(2, "0"),
+  ].join("-");
+  return { quotaDate, start, end, timeZone: YOUTUBE_QUOTA_TIME_ZONE };
+}
 
 function readJsonSetting(key, fallback) {
   const row = db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key);
@@ -1151,6 +1217,42 @@ export function listRuns(limit = 20) {
       terms: JSON.parse(run.terms_json || "[]"),
       channel_inputs: JSON.parse(run.channel_inputs_json || "[]"),
     }));
+}
+
+export function quotaEstimate(now = new Date(), extraRuns = []) {
+  const window = quotaWindow(now);
+  const rows = db.prepare(`
+    SELECT
+      id, started_at, status, quota_units, videos_scanned,
+      comments_scanned, matches_found, message
+    FROM search_runs
+    WHERE started_at >= ? AND started_at < ?
+    ORDER BY started_at DESC
+  `).all(window.start.toISOString(), window.end.toISOString());
+
+  const runMap = new Map(rows.map((run) => [run.id, run]));
+  for (const run of extraRuns) {
+    if (!run?.id || runMap.has(run.id)) continue;
+    if (run.started_at < window.start.toISOString() || run.started_at >= window.end.toISOString()) continue;
+    runMap.set(run.id, run);
+  }
+
+  const runs = [...runMap.values()].sort((left, right) => String(right.started_at).localeCompare(String(left.started_at)));
+  const usedUnits = runs.reduce((total, run) => total + Number(run.quota_units || 0), 0);
+  const dailyLimitUnits = Math.max(1, Math.floor(Number(YOUTUBE_DAILY_QUOTA_UNITS) || 10000));
+  return {
+    source: "local-runs",
+    estimated: true,
+    timeZone: window.timeZone,
+    quotaDate: window.quotaDate,
+    windowStart: window.start.toISOString(),
+    windowEnd: window.end.toISOString(),
+    dailyLimitUnits,
+    usedUnits,
+    remainingUnits: Math.max(0, dailyLimitUnits - usedUnits),
+    percentUsed: Math.min(100, Math.round((usedUnits / dailyLimitUnits) * 1000) / 10),
+    runs,
+  };
 }
 
 export function stats() {

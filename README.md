@@ -114,6 +114,10 @@ convert them to a handle or channel ID.
   batch on later runs, then refreshes already-filled videos after initial
   coverage is complete. It uses a configurable request delay and pauses at the
   configured quota budget.
+- The Backfill panel also shows a local daily quota estimate for the current
+  Pacific Time quota day. Set `YOUTUBE_DAILY_QUOTA_UNITS` if Google grants the
+  project a non-default daily limit. Google Cloud Console remains the source of
+  truth when other apps or API keys share the same project quota.
 - API calls are sequential to keep quota and failure behavior predictable.
 - Scan results are cached in SQLite, so local searches are fast after comments
   have been fetched once.
