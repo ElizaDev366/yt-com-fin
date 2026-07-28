@@ -20,7 +20,7 @@ import { YOUTUBE_API_KEY } from "./config.js";
 import { log } from "./logger.js";
 import { compileMatchers, findTermMatches, normalizeTerms } from "./query.js";
 import { unique, nowIso } from "./utils.js";
-import { QuotaBudgetReached, YouTubeApi } from "./youtube-api.js";
+import { QuotaBudgetReached, YouTubeApi, YouTubeApiError } from "./youtube-api.js";
 
 const BACKFILL_COMMENT_BATCH_SIZE = 10;
 
@@ -34,6 +34,10 @@ function scanLimit(value, fallback) {
 
 function runLimitValue(value) {
   return Number.isFinite(value) ? value : 0;
+}
+
+function isYouTubeQuotaExceeded(error) {
+  return error instanceof YouTubeApiError && String(error.reason || "").toLowerCase() === "quotaexceeded";
 }
 
 function logicalMatches(text, matchers, matchMode) {
@@ -384,7 +388,7 @@ export async function scanChannels({
           totals,
         });
       } catch (error) {
-        if (error instanceof QuotaBudgetReached) throw error;
+        if (error instanceof QuotaBudgetReached || isYouTubeQuotaExceeded(error)) throw error;
         totals.channelsScanned += 1;
         totals.channelsSkipped += 1;
         totals.quotaUnits = youtube.quotaUnits;
@@ -471,10 +475,12 @@ export async function scanChannels({
     });
     return totals;
   } catch (error) {
-    if (error instanceof QuotaBudgetReached) {
+    if (error instanceof QuotaBudgetReached || isYouTubeQuotaExceeded(error)) {
       totals.status = "quota-paused";
       totals.quotaUnits = youtube.quotaUnits;
-      totals.message = `Paused at the configured quota budget (${youtube.quotaUnits}/${error.quotaBudgetUnits} units).`;
+      totals.message = error instanceof QuotaBudgetReached
+        ? `Paused at the configured quota budget (${youtube.quotaUnits}/${error.quotaBudgetUnits} units).`
+        : `Paused because YouTube reported the project quota is exhausted (${youtube.quotaUnits} local units in this run).`;
       log("scan.run.quota-paused", {
         runId,
         message: totals.message,
