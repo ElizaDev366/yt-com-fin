@@ -100,8 +100,13 @@ Search comments already stored locally:
 
 ```bash
 npm run search -- "certificate signing request"
+npm run search -- --sort likes_desc "certificate signing request"
 npm run search -- --regex "upload\\s+csr|certificate.*request"
 ```
+
+The web UI can sort local search results by relevance, newest, oldest, most
+likes, or most video views. Video view counts are stored when future sync and
+backfill runs refresh YouTube video statistics.
 
 ## Channel Inputs
 

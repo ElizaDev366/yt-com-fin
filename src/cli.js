@@ -70,6 +70,7 @@ Examples:
   npm run scan -- --channel @Yubico --term csr --max-videos 25 --max-comments 100
   npm run scan -- --channels channels.txt --terms terms.txt
   npm run search -- "certificate signing request"
+  npm run search -- --sort likes_desc "certificate signing request"
   node src/cli.js matches --term "heel clicks" --limit 0 --unique
   npm run search -- --regex "upload\\\\s+csr|certificate.*request"
 `.trim());
@@ -183,6 +184,7 @@ async function main() {
     const results = searchComments(query, {
       regexMode: Boolean(flags.regex),
       limit: Number(flags.limit || 50),
+      sort: flags.sort || "relevance",
     });
     printResults(results);
     return;

@@ -70,6 +70,12 @@ function formatNumber(value) {
   return Number(value || 0).toLocaleString();
 }
 
+function metricText(value, singular, plural = `${singular}s`) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) return "";
+  return `${formatNumber(number)} ${number === 1 ? singular : plural}`;
+}
+
 function formatDate(value) {
   if (!value) return "";
   return new Date(value).toLocaleString(undefined, {
@@ -449,6 +455,20 @@ function termsForResult(result, highlightTerms) {
       : activeTerms();
 }
 
+function resultMetrics(result) {
+  const metrics = [];
+  if (Number(result.like_count || 0) > 0) metrics.push(metricText(result.like_count, "like"));
+  if (result.view_count !== undefined && result.view_count !== null) {
+    metrics.push(metricText(result.view_count, "view"));
+  }
+  return metrics.filter(Boolean);
+}
+
+function resultByline(result, base) {
+  const metrics = resultMetrics(result);
+  return metrics.length ? `${base} · ${metrics.join(" · ")}` : base;
+}
+
 function appendMatchLine(container, result, highlightTerms = []) {
   const isTitleMatch = result.match_scope === "title";
   const item = document.createElement("div");
@@ -473,9 +493,12 @@ function appendMatchLine(container, result, highlightTerms = []) {
 
   const byline = document.createElement("p");
   byline.className = "byline";
-  byline.textContent = isTitleMatch
-    ? `${result.channel_title || "YouTube"} · title match`
-    : `${result.channel_title || "YouTube"} · ${result.author || "Unknown author"}`;
+  byline.textContent = resultByline(
+    result,
+    isTitleMatch
+      ? `${result.channel_title || "YouTube"} · title match`
+      : `${result.channel_title || "YouTube"} · ${result.author || "Unknown author"}`,
+  );
 
   item.append(meta, text, byline);
   container.append(item);
@@ -566,9 +589,12 @@ function renderResults(results, title = "Recent Matches", highlightTerms = []) {
     );
     const byline = node.querySelector(".byline");
     byline.textContent = group.results.length === 1
-      ? isTitleMatch
-        ? `${result.channel_title || "YouTube"} · title match`
-        : `${result.channel_title || "YouTube"} · ${result.author || "Unknown author"}`
+      ? resultByline(
+          result,
+          isTitleMatch
+            ? `${result.channel_title || "YouTube"} · title match`
+            : `${result.channel_title || "YouTube"} · ${result.author || "Unknown author"}`,
+        )
       : `${group.channelTitle} · ${formatNumber(group.results.length)} matches in this video`;
 
     if (group.results.length > 1) {
@@ -759,8 +785,9 @@ $("#search-form").addEventListener("submit", async (event) => {
   const query = $("#search-query").value.trim();
   if (!query) return;
   try {
+    const sort = $("#search-sort").value || "relevance";
     const payload = await fetchJson(
-      `/api/search?q=${encodeURIComponent(query)}&regex_mode=${$("#search-regex").checked}&limit=100`,
+      `/api/search?q=${encodeURIComponent(query)}&regex_mode=${$("#search-regex").checked}&sort=${encodeURIComponent(sort)}&limit=100`,
     );
     renderResults(payload.results || [], "Search Results", [query]);
   } catch (error) {

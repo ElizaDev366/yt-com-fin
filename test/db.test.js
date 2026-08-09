@@ -22,7 +22,7 @@ const {
 
 const CHANNEL_ID = "UCtest_channel";
 
-function seedVideo(id, publishedAt = "2026-01-01T00:00:00.000Z") {
+function seedVideo(id, publishedAt = "2026-01-01T00:00:00.000Z", viewCount = null) {
   upsertChannel({
     id: CHANNEL_ID,
     input: "@test",
@@ -34,6 +34,7 @@ function seedVideo(id, publishedAt = "2026-01-01T00:00:00.000Z") {
     channelId: CHANNEL_ID,
     title: `Video ${id}`,
     publishedAt,
+    viewCount,
   });
 }
 
@@ -134,4 +135,43 @@ test("write transactions roll back batched comment writes", () => {
     0,
   );
   assert.equal(searchComments("temporary text").length, 0);
+});
+
+test("search comments can sort by date, likes, and video views", () => {
+  seedVideo("sort-video-low-views", "2026-01-01T00:00:00.000Z", 10);
+  seedVideo("sort-video-high-views", "2026-01-02T00:00:00.000Z", 5000);
+  seedVideo("sort-video-mid-views", "2026-01-03T00:00:00.000Z", 250);
+
+  upsertComment({
+    id: "sort-comment-old-liked",
+    videoId: "sort-video-low-views",
+    channelId: CHANNEL_ID,
+    author: "A",
+    text: "sortingneedle old liked",
+    likeCount: 75,
+    publishedAt: "2026-01-01T01:00:00.000Z",
+  });
+  upsertComment({
+    id: "sort-comment-new",
+    videoId: "sort-video-mid-views",
+    channelId: CHANNEL_ID,
+    author: "B",
+    text: "sortingneedle newest",
+    likeCount: 5,
+    publishedAt: "2026-01-03T01:00:00.000Z",
+  });
+  upsertComment({
+    id: "sort-comment-viewed",
+    videoId: "sort-video-high-views",
+    channelId: CHANNEL_ID,
+    author: "C",
+    text: "sortingneedle viewed",
+    likeCount: 20,
+    publishedAt: "2026-01-02T01:00:00.000Z",
+  });
+
+  assert.equal(searchComments("sortingneedle", { sort: "date_desc" })[0].comment_id, "sort-comment-new");
+  assert.equal(searchComments("sortingneedle", { sort: "date_asc" })[0].comment_id, "sort-comment-old-liked");
+  assert.equal(searchComments("sortingneedle", { sort: "likes_desc" })[0].comment_id, "sort-comment-old-liked");
+  assert.equal(searchComments("sortingneedle", { sort: "views_desc" })[0].comment_id, "sort-comment-viewed");
 });

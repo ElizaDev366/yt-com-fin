@@ -211,3 +211,23 @@ test("listUploadPage returns videos and a resumable cursor", async () => {
   assert.equal(result.videos[0].channelId, "UCtest");
   assert.equal(youtube.calls[0].params.maxResults, 25);
 });
+
+test("listVideoStats returns view counts keyed by video id", async () => {
+  const youtube = new FakeYouTubeApi([
+    {
+      items: [
+        { id: "video-1", statistics: { viewCount: "1234" } },
+        { id: "video-2", statistics: { viewCount: "0" } },
+      ],
+    },
+  ]);
+
+  const stats = await youtube.listVideoStats(["video-1", "video-2", "video-1"]);
+
+  assert.equal(stats.get("video-1").viewCount, 1234);
+  assert.equal(stats.get("video-2").viewCount, 0);
+  assert.equal(youtube.calls.length, 1);
+  assert.equal(youtube.calls[0].resource, "videos");
+  assert.equal(youtube.calls[0].params.part, "statistics");
+  assert.equal(youtube.calls[0].params.id, "video-1,video-2");
+});

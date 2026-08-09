@@ -414,6 +414,14 @@ small {
   margin-bottom: 0;
 }
 
+.search-row input[type="search"] {
+  flex: 1 1 auto;
+}
+
+#search-sort {
+  flex: 0 0 150px;
+}
+
 .ghost,
 .icon-button,
 .term-filter {

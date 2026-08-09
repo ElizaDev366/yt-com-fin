@@ -188,6 +188,13 @@
             </div>
             <form id="search-form" class="search-row">
               <input id="search-query" name="q" type="search" placeholder="Search cached comments" required />
+              <select id="search-sort" aria-label="Sort results">
+                <option value="relevance">Relevance</option>
+                <option value="date_desc">Newest</option>
+                <option value="date_asc">Oldest</option>
+                <option value="likes_desc">Most likes</option>
+                <option value="views_desc">Most views</option>
+              </select>
               <label class="check-row compact">
                 <input id="search-regex" type="checkbox" />
                 <span>Regex</span>

@@ -133,6 +133,34 @@ function persistUploadVideos(videos, channel) {
   });
 }
 
+async function enrichVideoStats(youtube, videos) {
+  if (!videos.length) return videos;
+  const stats = await youtube.listVideoStats(videos.map((video) => video.id));
+  return videos.map((video) => ({
+    ...video,
+    ...(stats.get(video.id) || {}),
+  }));
+}
+
+async function refreshBackfillItemStats({ youtube, items, totals, onProgress }) {
+  const stats = await youtube.listVideoStats(items.map((item) => item.video.id));
+  for (const item of items) {
+    const stat = stats.get(item.video.id);
+    if (!stat) continue;
+    item.video = { ...item.video, ...stat };
+    upsertVideo({
+      ...item.video,
+      channelId: item.channel.id,
+    });
+  }
+  totals.quotaUnits = youtube.quotaUnits;
+  progress(onProgress, {
+    phase: "video-stats",
+    message: `Updated view counts for ${items.length} video${items.length === 1 ? "" : "s"}.`,
+    totals: { ...totals, quotaUnits: youtube.quotaUnits },
+  });
+}
+
 function backfillCommentLimit(cappedComments, state) {
   const hasCursor = Boolean(parseCommentCursor(state?.comment_sync_cursor));
   const batchSize = hasCursor ? BACKFILL_CONTINUATION_COMMENT_BATCH_SIZE : BACKFILL_INITIAL_COMMENT_BATCH_SIZE;
@@ -154,11 +182,12 @@ async function discoverBackfillUploads({ youtube, channel, cappedVideos, totals,
   });
 
   const recentPage = await youtube.listUploadPage(channel, { maxResults: uploadLimit });
-  persistUploadVideos(recentPage.videos, channel);
+  const recentVideos = await enrichVideoStats(youtube, recentPage.videos);
+  persistUploadVideos(recentVideos, channel);
   totals.quotaUnits = youtube.quotaUnits;
   progress(onProgress, {
     phase: "list-videos",
-    message: `Found ${recentPage.videos.length} recent upload${recentPage.videos.length === 1 ? "" : "s"} for ${channel.title}`,
+    message: `Found ${recentVideos.length} recent upload${recentVideos.length === 1 ? "" : "s"} for ${channel.title}`,
     channel,
     totals: { ...totals, quotaUnits: youtube.quotaUnits },
   });
@@ -185,7 +214,8 @@ async function discoverBackfillUploads({ youtube, channel, cappedVideos, totals,
     pageToken: savedCursor.pageToken,
     maxResults: uploadLimit,
   });
-  persistUploadVideos(historicalPage.videos, channel);
+  const historicalVideos = await enrichVideoStats(youtube, historicalPage.videos);
+  persistUploadVideos(historicalVideos, channel);
   updateChannelUploadCursor(channel.id, historicalPage.cursor, { complete: historicalPage.complete });
   totals.quotaUnits = youtube.quotaUnits;
 }
@@ -462,14 +492,14 @@ export async function scanChannels({
           totals: { ...totals, quotaUnits: youtube.quotaUnits },
         });
 
-        const videos = await youtube.listUploads(channel, cappedVideos, ({ count }) => {
+        const videos = await enrichVideoStats(youtube, await youtube.listUploads(channel, cappedVideos, ({ count }) => {
           progress(onProgress, {
             phase: "list-videos",
             message: `Found ${count} upload${count === 1 ? "" : "s"} for ${channel.title}`,
             channel,
             totals: { ...totals, quotaUnits: youtube.quotaUnits },
           });
-        });
+        }));
 
         totals.quotaUnits = youtube.quotaUnits;
         log("scan.channel.videos", {
@@ -556,22 +586,27 @@ export async function scanChannels({
         totals: { ...totals, quotaUnits: youtube.quotaUnits },
       });
 
-      for (const item of plan.items) {
-        const commentLimit = backfillCommentLimit(cappedComments, item.state);
-        await syncVideoComments({
-          youtube,
-          runId,
-          channel: item.channel,
-          video: item.video,
-          cappedComments: commentLimit,
-          matchers,
-          matchMode: normalizedMatchMode,
-          totals,
-          onProgress,
-          persistCursor: true,
-          state: item.state,
-          includeReplies: false,
-        });
+      for (let index = 0; index < plan.items.length; index += 50) {
+        const batch = plan.items.slice(index, index + 50);
+        await refreshBackfillItemStats({ youtube, items: batch, totals, onProgress });
+
+        for (const item of batch) {
+          const commentLimit = backfillCommentLimit(cappedComments, item.state);
+          await syncVideoComments({
+            youtube,
+            runId,
+            channel: item.channel,
+            video: item.video,
+            cappedComments: commentLimit,
+            matchers,
+            matchMode: normalizedMatchMode,
+            totals,
+            onProgress,
+            persistCursor: true,
+            state: item.state,
+            includeReplies: false,
+          });
+        }
       }
     }
 

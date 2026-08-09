@@ -59,6 +59,7 @@ export function initDb() {
       title TEXT,
       url TEXT NOT NULL,
       published_at TEXT,
+      view_count INTEGER,
       last_comment_scan_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -278,6 +279,9 @@ function migrateSearchRuns() {
 }
 
 function migrateVideos() {
+  if (!columnExists("videos", "view_count")) {
+    db.exec("ALTER TABLE videos ADD COLUMN view_count INTEGER");
+  }
   if (!columnExists("videos", "comment_sync_cursor")) {
     db.exec("ALTER TABLE videos ADD COLUMN comment_sync_cursor TEXT");
   }
@@ -960,17 +964,21 @@ export function upsertChannel(channel) {
 
 export function upsertVideo(video) {
   const timestamp = nowIso();
+  const viewCount = video.viewCount === undefined || video.viewCount === null || video.viewCount === ""
+    ? null
+    : Math.max(0, Math.floor(Number(video.viewCount) || 0));
   db.prepare(`
     INSERT INTO videos (
-      id, channel_id, title, url, published_at, last_comment_scan_at,
-      created_at, updated_at
+      id, channel_id, title, url, published_at, view_count,
+      last_comment_scan_at, created_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       channel_id = excluded.channel_id,
       title = COALESCE(excluded.title, videos.title),
       url = excluded.url,
       published_at = COALESCE(excluded.published_at, videos.published_at),
+      view_count = COALESCE(excluded.view_count, videos.view_count),
       last_comment_scan_at = COALESCE(excluded.last_comment_scan_at, videos.last_comment_scan_at),
       updated_at = excluded.updated_at
   `).run(
@@ -979,6 +987,7 @@ export function upsertVideo(video) {
     video.title || null,
     video.url || commentUrl(video.id),
     video.publishedAt || null,
+    viewCount,
     video.lastCommentScanAt || null,
     timestamp,
     timestamp,
@@ -1301,6 +1310,7 @@ function rowToResult(row, terms = []) {
     text,
     excerpt: makeExcerpt(text, terms),
     like_count: row.like_count || 0,
+    view_count: row.view_count ?? null,
     published_at: row.published_at || "",
     result_url: commentUrl(row.video_id, commentId),
     term: row.term || "",
@@ -1309,14 +1319,102 @@ function rowToResult(row, terms = []) {
   };
 }
 
+export function normalizeSearchSort(sort = "relevance") {
+  const cleanSort = String(sort || "").trim().toLowerCase().replaceAll("-", "_");
+  if (["relevance", "date_desc", "date_asc", "likes_desc", "views_desc"].includes(cleanSort)) {
+    return cleanSort;
+  }
+  return "relevance";
+}
+
+function videoTitleOrder(sort) {
+  switch (normalizeSearchSort(sort)) {
+    case "date_asc":
+      return "COALESCE(v.published_at, v.updated_at) ASC, v.id ASC";
+    case "likes_desc":
+      return "COALESCE(v.published_at, v.updated_at) DESC, v.id ASC";
+    case "views_desc":
+      return "COALESCE(v.view_count, -1) DESC, COALESCE(v.published_at, v.updated_at) DESC, v.id ASC";
+    case "date_desc":
+    case "relevance":
+    default:
+      return "COALESCE(v.published_at, v.updated_at) DESC, v.id ASC";
+  }
+}
+
+function commentSearchOrder(sort) {
+  switch (normalizeSearchSort(sort)) {
+    case "date_desc":
+      return "COALESCE(c.published_at, c.fetched_at) DESC, c.id ASC";
+    case "date_asc":
+      return "COALESCE(c.published_at, c.fetched_at) ASC, c.id ASC";
+    case "likes_desc":
+      return "COALESCE(c.like_count, 0) DESC, COALESCE(c.published_at, c.fetched_at) DESC, c.id ASC";
+    case "views_desc":
+      return "COALESCE(v.view_count, -1) DESC, COALESCE(c.published_at, c.fetched_at) DESC, c.id ASC";
+    case "relevance":
+    default:
+      return "rank";
+  }
+}
+
+function resultDateValue(result) {
+  const timestamp = Date.parse(result.published_at || "");
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
+function resultNumberValue(value, fallback = 0) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+
+function compareResultFallback(left, right) {
+  return (
+    String(left.video_title || "").localeCompare(String(right.video_title || "")) ||
+    String(left.comment_id || left.video_id || "").localeCompare(String(right.comment_id || right.video_id || ""))
+  );
+}
+
+function sortSearchResults(results, sort) {
+  switch (normalizeSearchSort(sort)) {
+    case "date_desc":
+      return [...results].sort((left, right) => (
+        resultDateValue(right) - resultDateValue(left) ||
+        compareResultFallback(left, right)
+      ));
+    case "date_asc":
+      return [...results].sort((left, right) => (
+        resultDateValue(left) - resultDateValue(right) ||
+        compareResultFallback(left, right)
+      ));
+    case "likes_desc":
+      return [...results].sort((left, right) => (
+        resultNumberValue(right.like_count) - resultNumberValue(left.like_count) ||
+        resultDateValue(right) - resultDateValue(left) ||
+        compareResultFallback(left, right)
+      ));
+    case "views_desc":
+      return [...results].sort((left, right) => (
+        resultNumberValue(right.view_count, -1) - resultNumberValue(left.view_count, -1) ||
+        resultDateValue(right) - resultDateValue(left) ||
+        resultNumberValue(right.like_count) - resultNumberValue(left.like_count) ||
+        compareResultFallback(left, right)
+      ));
+    case "relevance":
+    default:
+      return results;
+  }
+}
+
 function escapeLike(value) {
   return String(value).replace(/[\\%_]/g, (character) => `\\${character}`);
 }
 
-function videoTitleResults(query, { regexMode = false, limit = 100 } = {}) {
+function videoTitleResults(query, { regexMode = false, limit = 100, sort = "relevance" } = {}) {
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];
   const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
+  const orderBy = videoTitleOrder(sort);
 
   if (regexMode) {
     const pattern = new RegExp(cleanQuery, "iu");
@@ -1324,10 +1422,10 @@ function videoTitleResults(query, { regexMode = false, limit = 100 } = {}) {
       SELECT
         'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
         v.channel_id, '' AS author, v.title AS text, 0 AS like_count,
-        v.published_at, v.title AS video_title, ch.title AS channel_title
+        v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
       FROM videos v
       JOIN channels ch ON ch.id = v.channel_id
-      ORDER BY COALESCE(v.published_at, v.updated_at) DESC
+      ORDER BY ${orderBy}
       LIMIT 50000
     `).all();
     return rows
@@ -1344,56 +1442,59 @@ function videoTitleResults(query, { regexMode = false, limit = 100 } = {}) {
     SELECT
       'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
       v.channel_id, '' AS author, v.title AS text, 0 AS like_count,
-      v.published_at, v.title AS video_title, ch.title AS channel_title
+      v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
     FROM videos v
     JOIN channels ch ON ch.id = v.channel_id
     WHERE ${conditions.join(" AND ")}
-    ORDER BY COALESCE(v.published_at, v.updated_at) DESC
+    ORDER BY ${orderBy}
     LIMIT ?
   `).all(...params, cappedLimit);
   return rows.map((row) => rowToResult(row, tokens));
 }
 
-export function searchComments(query, { regexMode = false, limit = 100 } = {}) {
+export function searchComments(query, { regexMode = false, limit = 100, sort = "relevance" } = {}) {
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];
   const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
-  const titleResults = videoTitleResults(cleanQuery, { regexMode, limit: cappedLimit });
+  const cleanSort = normalizeSearchSort(sort);
+  const titleResults = videoTitleResults(cleanQuery, { regexMode, limit: cappedLimit, sort: cleanSort });
 
   if (regexMode) {
     if (cleanQuery.length > 200) throw new Error("Regex patterns are limited to 200 characters.");
     const pattern = new RegExp(cleanQuery, "iu");
+    const regexSort = cleanSort === "relevance" ? "date_desc" : cleanSort;
     const rows = db.prepare(`
       SELECT
         c.id, c.video_id, c.channel_id, c.author, c.text, c.like_count,
-        c.published_at, v.title AS video_title, ch.title AS channel_title
+        v.view_count, c.published_at, v.title AS video_title, ch.title AS channel_title
       FROM comments c
       JOIN videos v ON v.id = c.video_id
       JOIN channels ch ON ch.id = c.channel_id
-      ORDER BY COALESCE(c.published_at, c.fetched_at) DESC
+      ORDER BY ${commentSearchOrder(regexSort)}
       LIMIT 50000
     `).all();
     const commentResults = rows
       .filter((row) => pattern.test(row.text || ""))
       .slice(0, cappedLimit)
       .map((row) => rowToResult(row, [cleanQuery]));
-    return [...titleResults, ...commentResults].slice(0, cappedLimit);
+    return sortSearchResults([...titleResults, ...commentResults], regexSort).slice(0, cappedLimit);
   }
 
   const tokens = parseSearchTokens(cleanQuery);
   const rows = db.prepare(`
     SELECT
       c.id AS comment_id, c.video_id, c.channel_id, c.author, c.text, c.like_count,
-      c.published_at, v.title AS video_title, ch.title AS channel_title
+      v.view_count, c.published_at, v.title AS video_title, ch.title AS channel_title
     FROM comment_fts f
     JOIN comments c ON c.rowid = f.rowid
     JOIN videos v ON v.id = c.video_id
     JOIN channels ch ON ch.id = c.channel_id
     WHERE comment_fts MATCH ?
-    ORDER BY rank
+    ORDER BY ${commentSearchOrder(cleanSort)}
     LIMIT ?
   `).all(ftsQuery(cleanQuery), cappedLimit);
-  return [...titleResults, ...rows.map((row) => rowToResult(row, tokens))].slice(0, cappedLimit);
+  return sortSearchResults([...titleResults, ...rows.map((row) => rowToResult(row, tokens))], cleanSort)
+    .slice(0, cappedLimit);
 }
 
 export function searchMatchSet({ terms = [], matchMode = "any", limit = 100 } = {}) {
@@ -1406,7 +1507,7 @@ export function searchMatchSet({ terms = [], matchMode = "any", limit = 100 } = 
     SELECT
       'comment' AS match_scope, c.id AS comment_id, c.video_id, c.channel_id,
       c.author, c.text, c.like_count, c.published_at,
-      v.title AS video_title, ch.title AS channel_title
+      v.view_count, v.title AS video_title, ch.title AS channel_title
     FROM comments c
     JOIN videos v ON v.id = c.video_id
     JOIN channels ch ON ch.id = c.channel_id
@@ -1414,7 +1515,7 @@ export function searchMatchSet({ terms = [], matchMode = "any", limit = 100 } = 
     SELECT
       'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
       v.channel_id, '' AS author, v.title AS text, 0 AS like_count,
-      v.published_at, v.title AS video_title, ch.title AS channel_title
+      v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
     FROM videos v
     JOIN channels ch ON ch.id = v.channel_id
     ORDER BY published_at DESC
@@ -1460,7 +1561,7 @@ export function listMatches({ runId = "", term = "", limit = 100, uniqueComments
       'comment' AS match_scope, m.created_at,
       m.run_id, m.comment_id, m.term, m.matched_text AS text,
       c.video_id, c.channel_id, c.author, c.like_count, c.published_at,
-      v.title AS video_title, ch.title AS channel_title
+      v.view_count, v.title AS video_title, ch.title AS channel_title
     FROM matches m
     JOIN comments c ON c.id = m.comment_id
     JOIN videos v ON v.id = c.video_id
@@ -1474,7 +1575,7 @@ export function listMatches({ runId = "", term = "", limit = 100, uniqueComments
       'title' AS match_scope, vm.created_at,
       vm.run_id, NULL AS comment_id, vm.term, vm.matched_text AS text,
       v.id AS video_id, v.channel_id, '' AS author, 0 AS like_count,
-      v.published_at, v.title AS video_title, ch.title AS channel_title
+      v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
     FROM video_matches vm
     JOIN videos v ON v.id = vm.video_id
     JOIN channels ch ON ch.id = v.channel_id

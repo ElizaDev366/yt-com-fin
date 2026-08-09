@@ -141,6 +141,15 @@ function uploadVideoFromItem(item, channelId) {
   };
 }
 
+function videoStatsFromItem(item) {
+  if (!item?.id) return null;
+  const viewCount = Number(item.statistics?.viewCount);
+  return {
+    id: item.id,
+    viewCount: Number.isFinite(viewCount) ? viewCount : null,
+  };
+}
+
 function requestParamsForLog(params = {}) {
   return Object.fromEntries(
     Object.entries(params)
@@ -368,6 +377,27 @@ export class YouTubeApi {
       cursor: nextPageToken ? { pageToken: nextPageToken } : null,
       complete: !nextPageToken,
     };
+  }
+
+  async listVideoStats(videoIds = []) {
+    const cleanIds = [...new Set(videoIds.map((id) => String(id || "").trim()).filter(Boolean))];
+    const stats = new Map();
+
+    for (let index = 0; index < cleanIds.length; index += 50) {
+      const ids = cleanIds.slice(index, index + 50);
+      if (!ids.length) continue;
+      const payload = await this.request("videos", {
+        part: "statistics",
+        id: ids.join(","),
+        maxResults: 50,
+      });
+      for (const item of payload.items || []) {
+        const stat = videoStatsFromItem(item);
+        if (stat) stats.set(stat.id, stat);
+      }
+    }
+
+    return stats;
   }
 
   async listCommentReplies(parentId, maxReplies = Infinity, videoId = "") {
