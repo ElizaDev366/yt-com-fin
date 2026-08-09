@@ -25,6 +25,7 @@ import {
   listTermSets,
   listWatchChannels,
   listWatchTerms,
+  markInterruptedRuns,
   quotaEstimate,
   saveWatchChannel,
   saveTermSetTerm,
@@ -278,7 +279,14 @@ function activeQuotaRuns() {
 }
 
 function backfillChannelInputs() {
+  const seen = new Set();
   return listWatchChannels({ enabledOnly: true })
+    .filter((channel) => {
+      const key = channel.channel_id || String(channel.input || "").trim().toLowerCase();
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
     .map((channel) => channel.input)
     .filter(Boolean)
     .sort((left, right) => left.localeCompare(right, undefined, { sensitivity: "base" }));
@@ -288,6 +296,20 @@ function rotateInputs(inputs, startIndex) {
   if (!inputs.length) return [];
   const normalizedStart = Math.max(0, Math.floor(Number(startIndex) || 0)) % inputs.length;
   return [...inputs.slice(normalizedStart), ...inputs.slice(0, normalizedStart)];
+}
+
+function backfillQuotaBudget(settings, now = new Date()) {
+  const quota = quotaEstimate(now, activeQuotaRuns());
+  const configuredLimit = Math.max(1, Math.floor(Number(settings.maxQuotaUnits) || quota.dailyLimitUnits));
+  const budgetUnits = Math.max(0, Math.min(
+    configuredLimit - Number(quota.usedUnits || 0),
+    Number(quota.remainingUnits || 0),
+  ));
+  return {
+    quota,
+    configuredLimit,
+    budgetUnits,
+  };
 }
 
 function startScanJob(body, user = null) {
@@ -384,6 +406,13 @@ function startBackfillJob({ reason = "manual" } = {}) {
   }
   const startIndex = currentSettings.nextChannelIndex % allChannelInputs.length;
   const channelInputs = rotateInputs(allChannelInputs, startIndex);
+  const quotaBudget = backfillQuotaBudget(currentSettings);
+  if (quotaBudget.budgetUnits <= 0) {
+    throw Object.assign(
+      new Error("No local YouTube quota remains for the current Pacific Time quota day."),
+      { statusCode: 429 },
+    );
+  }
   const settings = updateBackfillSettings({
     lastStartedAt: new Date().toISOString(),
     lastCompletedAt: "",
@@ -402,6 +431,9 @@ function startBackfillJob({ reason = "manual" } = {}) {
     maxVideosPerChannel: settings.maxVideosPerChannel,
     maxCommentsPerVideo: settings.maxCommentsPerVideo,
     maxQuotaUnits: settings.maxQuotaUnits,
+    quotaBudgetUnits: quotaBudget.budgetUnits,
+    quotaUsedUnits: quotaBudget.quota.usedUnits,
+    dailyLimitUnits: quotaBudget.quota.dailyLimitUnits,
     requestDelayMs: settings.requestDelayMs,
   });
   const job = {
@@ -418,6 +450,9 @@ function startBackfillJob({ reason = "manual" } = {}) {
       channelCount: allChannelInputs.length,
       startChannelIndex: startIndex,
       startChannel: channelInputs[0] || "",
+      quotaBudgetUnits: quotaBudget.budgetUnits,
+      quotaUsedUnits: quotaBudget.quota.usedUnits,
+      dailyLimitUnits: quotaBudget.quota.dailyLimitUnits,
     },
   };
   jobs.set(id, job);
@@ -428,7 +463,7 @@ function startBackfillJob({ reason = "manual" } = {}) {
     useSavedTerms: false,
     maxVideosPerChannel: settings.maxVideosPerChannel,
     maxCommentsPerVideo: settings.maxCommentsPerVideo,
-    quotaBudgetUnits: settings.maxQuotaUnits,
+    quotaBudgetUnits: quotaBudget.budgetUnits,
     requestDelayMs: settings.requestDelayMs,
     coverageFirstBackfill: true,
     regexMode: false,
@@ -535,6 +570,25 @@ function checkDailyBackfill() {
   }
 }
 
+function markInterruptedBackfillOnStartup() {
+  const interruptedRuns = markInterruptedRuns("Interrupted by server restart.");
+  if (interruptedRuns) {
+    log("runs.interrupted-on-startup", { count: interruptedRuns });
+  }
+  const settings = getBackfillSettings();
+  if (settings.lastStatus !== "running") return;
+  const nextSettings = updateBackfillSettings({
+    lastCompletedAt: new Date().toISOString(),
+    lastStatus: "interrupted",
+    lastMessage: "Backfill interrupted by server restart. It can resume from saved cursors.",
+  });
+  log("backfill.interrupted-on-startup", {
+    lastStartedAt: settings.lastStartedAt,
+    lastRunId: settings.lastRunId,
+    nextChannelIndex: nextSettings.nextChannelIndex,
+  });
+}
+
 async function route(request, response) {
   const requestUrl = new URL(request.url, `http://${request.headers.host || "127.0.0.1"}`);
   const user = currentUser(request);
@@ -614,6 +668,7 @@ async function route(request, response) {
   if (requestUrl.pathname === "/api/backfill" && request.method === "GET") {
     sendJson(response, 200, {
       settings: getBackfillSettings(),
+      quota: quotaEstimate(new Date(), activeQuotaRuns()),
       activeJob: activeBackfillJobId ? jobs.get(activeBackfillJobId) || null : null,
     });
     return;
@@ -869,6 +924,7 @@ async function route(request, response) {
 }
 
 export function startServer(port = PORT) {
+  markInterruptedBackfillOnStartup();
   const server = http.createServer((request, response) => {
     const started = Date.now();
     const requestUrl = new URL(request.url, `http://${request.headers.host || "127.0.0.1"}`);

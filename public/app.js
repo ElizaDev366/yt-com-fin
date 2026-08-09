@@ -344,20 +344,24 @@ async function refreshLogs() {
 }
 
 function backfillPayloadFromForm() {
+  const quotaFallback = Number($("#backfill-quota").max || 10000);
   return {
     enabled: $("#backfill-enabled").checked,
     timeUtc: $("#backfill-time").value || "09:00",
-    maxQuotaUnits: Number($("#backfill-quota").value || 7500),
+    maxQuotaUnits: Number($("#backfill-quota").value || quotaFallback),
     requestDelayMs: Number($("#backfill-delay").value || 250),
     maxVideosPerChannel: Number($("#backfill-videos").value || 0),
     maxCommentsPerVideo: Number($("#backfill-comments").value || 0),
   };
 }
 
-function renderBackfillSettings(settings = {}) {
+function renderBackfillSettings(settings = {}, quota = {}) {
+  const quotaLimit = Number(quota.dailyLimitUnits || 10000);
+  const quotaInput = $("#backfill-quota");
+  quotaInput.max = String(quotaLimit);
   $("#backfill-enabled").checked = Boolean(settings.enabled);
   $("#backfill-time").value = settings.timeUtc || "09:00";
-  $("#backfill-quota").value = Number(settings.maxQuotaUnits || 7500);
+  quotaInput.value = Number(settings.maxQuotaUnits || quotaLimit);
   $("#backfill-delay").value = Number(settings.requestDelayMs || 250);
   $("#backfill-videos").value = Number(settings.maxVideosPerChannel || 0);
   $("#backfill-comments").value = Number(settings.maxCommentsPerVideo || 0);
@@ -369,7 +373,7 @@ function renderBackfillSettings(settings = {}) {
 
 async function refreshBackfill() {
   const payload = await fetchJson("/api/backfill");
-  renderBackfillSettings(payload.settings || {});
+  renderBackfillSettings(payload.settings || {}, payload.quota || {});
   if (payload.activeJob?.id) {
     activeBackfillJobId = payload.activeJob.id;
     setBackfillJob(payload.activeJob);

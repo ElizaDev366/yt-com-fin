@@ -6,6 +6,18 @@ import { ensureDir, nowIso } from "./utils.js";
 
 export const LOG_PATH = path.join(DATA_DIR, "app.log");
 
+const LOG_MAX_BYTES = Math.max(
+  1024 * 1024,
+  Math.floor(Number(process.env.YT_COMMENT_SEARCH_LOG_MAX_BYTES) || 32 * 1024 * 1024),
+);
+const LOG_BACKUP_COUNT = Math.max(
+  1,
+  Math.floor(Number(process.env.YT_COMMENT_SEARCH_LOG_BACKUP_COUNT) || 3),
+);
+const LOG_TAIL_CHUNK_BYTES = 64 * 1024;
+const LOG_TAIL_MAX_BYTES = 8 * 1024 * 1024;
+let currentLogBytes = null;
+
 const REDACTED_KEYS = new Set([
   "apikey",
   "api_key",
@@ -65,15 +77,47 @@ function cleanValue(value, key = "") {
   return cleanString(value);
 }
 
+function fileSize(filePath) {
+  try {
+    return fs.statSync(filePath).size;
+  } catch (error) {
+    if (error.code === "ENOENT") return 0;
+    throw error;
+  }
+}
+
+function rotateLogsIfNeeded(incomingBytes) {
+  if (currentLogBytes === null) currentLogBytes = fileSize(LOG_PATH);
+  if (currentLogBytes + incomingBytes <= LOG_MAX_BYTES) return;
+
+  const oldestPath = `${LOG_PATH}.${LOG_BACKUP_COUNT}`;
+  if (fs.existsSync(oldestPath)) fs.unlinkSync(oldestPath);
+  for (let index = LOG_BACKUP_COUNT - 1; index >= 1; index -= 1) {
+    const sourcePath = `${LOG_PATH}.${index}`;
+    if (fs.existsSync(sourcePath)) fs.renameSync(sourcePath, `${LOG_PATH}.${index + 1}`);
+  }
+  if (fs.existsSync(LOG_PATH)) fs.renameSync(LOG_PATH, `${LOG_PATH}.1`);
+  currentLogBytes = 0;
+  console.log(`[${nowIso()}] logger.rotated path=${LOG_PATH} maxBytes=${LOG_MAX_BYTES}`);
+}
+
 export function log(event, details = {}) {
   const entry = {
     at: nowIso(),
     event,
     ...cleanValue(details),
   };
+  const line = `${JSON.stringify(entry)}\n`;
   try {
     ensureDir(DATA_DIR);
-    fs.appendFileSync(LOG_PATH, `${JSON.stringify(entry)}\n`);
+    try {
+      rotateLogsIfNeeded(Buffer.byteLength(line));
+    } catch (error) {
+      currentLogBytes = null;
+      console.error("logger.rotate.failed", error);
+    }
+    fs.appendFileSync(LOG_PATH, line);
+    if (currentLogBytes !== null) currentLogBytes += Buffer.byteLength(line);
   } catch (error) {
     console.error("logger.write.failed", error);
   }
@@ -87,16 +131,49 @@ export function log(event, details = {}) {
   return entry;
 }
 
-export function readRecentLogs(limit = 200) {
+export function readRecentLogFile(
+  filePath,
+  limit = 200,
+  { chunkBytes = LOG_TAIL_CHUNK_BYTES, maxReadBytes = LOG_TAIL_MAX_BYTES } = {},
+) {
   const cappedLimit = Math.max(1, Math.min(Number(limit) || 200, 1000));
+  const cappedChunkBytes = Math.max(1024, Math.floor(Number(chunkBytes) || LOG_TAIL_CHUNK_BYTES));
+  const cappedMaxReadBytes = Math.max(
+    cappedChunkBytes,
+    Math.floor(Number(maxReadBytes) || LOG_TAIL_MAX_BYTES),
+  );
+  let fileDescriptor;
   try {
-    if (!fs.existsSync(LOG_PATH)) return [];
-    return fs
-      .readFileSync(LOG_PATH, "utf8")
-      .trim()
+    fileDescriptor = fs.openSync(filePath, "r");
+    const size = fs.fstatSync(fileDescriptor).size;
+    if (!size) return [];
+
+    const chunks = [];
+    let position = size;
+    let bytesRead = 0;
+    let newlineCount = 0;
+    while (position > 0 && bytesRead < cappedMaxReadBytes && newlineCount <= cappedLimit) {
+      const readLength = Math.min(cappedChunkBytes, position, cappedMaxReadBytes - bytesRead);
+      position -= readLength;
+      const buffer = Buffer.allocUnsafe(readLength);
+      const actualBytesRead = fs.readSync(fileDescriptor, buffer, 0, readLength, position);
+      const chunk = actualBytesRead === readLength ? buffer : buffer.subarray(0, actualBytesRead);
+      chunks.unshift(chunk);
+      bytesRead += actualBytesRead;
+      for (const byte of chunk) {
+        if (byte === 10) newlineCount += 1;
+      }
+      if (actualBytesRead === 0) break;
+    }
+
+    const reachedStart = position === 0;
+    const lines = Buffer.concat(chunks)
+      .toString("utf8")
       .split(/\r?\n/)
-      .filter(Boolean)
-      .slice(-cappedLimit)
+      .filter(Boolean);
+    if (!reachedStart) lines.shift();
+
+    return lines.slice(-cappedLimit)
       .map((line) => {
         try {
           return JSON.parse(line);
@@ -105,6 +182,13 @@ export function readRecentLogs(limit = 200) {
         }
       });
   } catch (error) {
+    if (error.code === "ENOENT") return [];
     return [cleanValue(error)];
+  } finally {
+    if (fileDescriptor !== undefined) fs.closeSync(fileDescriptor);
   }
+}
+
+export function readRecentLogs(limit = 200) {
+  return readRecentLogFile(LOG_PATH, limit);
 }

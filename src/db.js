@@ -12,12 +12,19 @@ db.exec("PRAGMA busy_timeout=5000");
 db.exec("PRAGMA foreign_keys=ON");
 
 const YOUTUBE_QUOTA_TIME_ZONE = "America/Los_Angeles";
+const COMMENT_FTS_ROWID_SCHEMA_VERSION = "2";
+let transactionSequence = 0;
+
+function dailyQuotaLimitUnits() {
+  return Math.max(1, Math.floor(Number(YOUTUBE_DAILY_QUOTA_UNITS) || 10000));
+}
 
 export function initDb() {
   db.exec(`
     CREATE TABLE IF NOT EXISTS watch_channels (
       input TEXT PRIMARY KEY,
       label TEXT,
+      channel_id TEXT REFERENCES channels(id) ON DELETE SET NULL,
       enabled INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -37,6 +44,9 @@ export function initDb() {
       handle TEXT,
       uploads_playlist_id TEXT,
       thumbnail_url TEXT,
+      uploads_sync_cursor TEXT,
+      uploads_fully_scanned_at TEXT,
+      uploads_last_checked_at TEXT,
       source TEXT NOT NULL DEFAULT 'api',
       last_scanned_at TEXT,
       created_at TEXT NOT NULL,
@@ -184,7 +194,10 @@ export function initDb() {
   `);
 
   migrateSearchRuns();
+  migrateWatchChannels();
+  migrateChannels();
   migrateVideos();
+  migrateCommentFtsRowIds();
 }
 
 export function getDb() {
@@ -195,8 +208,61 @@ export function closeDb() {
   db.close();
 }
 
+export function withDbTransaction(callback) {
+  const savepoint = `app_write_${transactionSequence += 1}`;
+  db.exec(`SAVEPOINT ${savepoint}`);
+  try {
+    const result = callback();
+    db.exec(`RELEASE ${savepoint}`);
+    return result;
+  } catch (error) {
+    try {
+      db.exec(`ROLLBACK TO ${savepoint}`);
+    } catch {}
+    try {
+      db.exec(`RELEASE ${savepoint}`);
+    } catch {}
+    throw error;
+  }
+}
+
 function columnExists(table, column) {
   return db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column);
+}
+
+function migrateWatchChannels() {
+  if (!columnExists("watch_channels", "channel_id")) {
+    db.exec("ALTER TABLE watch_channels ADD COLUMN channel_id TEXT");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS watch_channels_channel_id ON watch_channels(channel_id)");
+  db.prepare(`
+    UPDATE watch_channels
+    SET channel_id = (
+      SELECT ch.id
+      FROM channels ch
+      WHERE ch.id = watch_channels.input OR ch.input = watch_channels.input
+      ORDER BY ch.updated_at DESC
+      LIMIT 1
+    )
+    WHERE (channel_id IS NULL OR channel_id = '')
+      AND EXISTS (
+        SELECT 1
+        FROM channels ch
+        WHERE ch.id = watch_channels.input OR ch.input = watch_channels.input
+      )
+  `).run();
+}
+
+function migrateChannels() {
+  if (!columnExists("channels", "uploads_sync_cursor")) {
+    db.exec("ALTER TABLE channels ADD COLUMN uploads_sync_cursor TEXT");
+  }
+  if (!columnExists("channels", "uploads_fully_scanned_at")) {
+    db.exec("ALTER TABLE channels ADD COLUMN uploads_fully_scanned_at TEXT");
+  }
+  if (!columnExists("channels", "uploads_last_checked_at")) {
+    db.exec("ALTER TABLE channels ADD COLUMN uploads_last_checked_at TEXT");
+  }
 }
 
 function migrateSearchRuns() {
@@ -214,6 +280,59 @@ function migrateSearchRuns() {
 function migrateVideos() {
   if (!columnExists("videos", "comment_sync_cursor")) {
     db.exec("ALTER TABLE videos ADD COLUMN comment_sync_cursor TEXT");
+  }
+}
+
+function migrateCommentFtsRowIds() {
+  const setting = db
+    .prepare("SELECT value FROM app_settings WHERE key = ?")
+    .get("comment_fts.rowid_schema_version");
+
+  if (setting?.value === COMMENT_FTS_ROWID_SCHEMA_VERSION) {
+    return;
+  }
+
+  const counts = db.prepare(`
+    SELECT
+      (SELECT count(*) FROM comments) AS comments_count,
+      (SELECT count(*) FROM comment_fts) AS fts_count,
+      (
+        SELECT count(*)
+        FROM comment_fts f
+        JOIN comments c ON c.rowid = f.rowid AND c.id = f.comment_id
+      ) AS aligned_count
+  `).get();
+
+  if (
+    setting?.value === COMMENT_FTS_ROWID_SCHEMA_VERSION &&
+    counts.comments_count === counts.fts_count &&
+    counts.comments_count === counts.aligned_count
+  ) {
+    return;
+  }
+
+  const timestamp = nowIso();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("DELETE FROM comment_fts").run();
+    db.prepare(`
+      INSERT INTO comment_fts (rowid, text, comment_id, video_id, channel_id)
+      SELECT rowid, text, id, video_id, channel_id
+      FROM comments
+    `).run();
+    db.prepare(`
+      INSERT INTO app_settings (key, value, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        value = excluded.value,
+        updated_at = excluded.updated_at
+    `).run("comment_fts.rowid_schema_version", COMMENT_FTS_ROWID_SCHEMA_VERSION, timestamp);
+    db.exec("COMMIT");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    throw error;
   }
 }
 
@@ -326,7 +445,7 @@ function uniqueOauthUsername(profile) {
 const DEFAULT_BACKFILL_SETTINGS = {
   enabled: false,
   timeUtc: "09:00",
-  maxQuotaUnits: 7500,
+  maxQuotaUnits: dailyQuotaLimitUnits(),
   requestDelayMs: 250,
   maxVideosPerChannel: 0,
   maxCommentsPerVideo: 0,
@@ -428,7 +547,10 @@ function normalizeBackfillSettings(patch = {}) {
     timeUtc: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(patch.timeUtc || ""))
       ? patch.timeUtc
       : DEFAULT_BACKFILL_SETTINGS.timeUtc,
-    maxQuotaUnits: Math.max(1, Math.min(Number(patch.maxQuotaUnits) || DEFAULT_BACKFILL_SETTINGS.maxQuotaUnits, 10000)),
+    maxQuotaUnits: Math.max(
+      1,
+      Math.min(Number(patch.maxQuotaUnits) || DEFAULT_BACKFILL_SETTINGS.maxQuotaUnits, dailyQuotaLimitUnits()),
+    ),
     requestDelayMs: Math.max(0, Math.min(Number(patch.requestDelayMs) || 0, 10000)),
     maxVideosPerChannel: Math.max(0, Math.floor(Number(patch.maxVideosPerChannel) || 0)),
     maxCommentsPerVideo: Math.max(0, Math.floor(Number(patch.maxCommentsPerVideo) || 0)),
@@ -452,18 +574,19 @@ export function updateBackfillSettings(patch = {}) {
   return next;
 }
 
-export function saveWatchChannel(input, label = "") {
+export function saveWatchChannel(input, label = "", channelId = "") {
   const cleanInput = String(input || "").trim();
   if (!cleanInput) throw new Error("Channel input is required.");
   const timestamp = nowIso();
   db.prepare(`
-    INSERT INTO watch_channels (input, label, enabled, created_at, updated_at)
-    VALUES (?, ?, 1, ?, ?)
+    INSERT INTO watch_channels (input, label, channel_id, enabled, created_at, updated_at)
+    VALUES (?, ?, NULLIF(?, ''), 1, ?, ?)
     ON CONFLICT(input) DO UPDATE SET
       label = COALESCE(NULLIF(excluded.label, ''), watch_channels.label),
+      channel_id = COALESCE(excluded.channel_id, watch_channels.channel_id),
       enabled = 1,
       updated_at = excluded.updated_at
-  `).run(cleanInput, String(label || "").trim(), timestamp, timestamp);
+  `).run(cleanInput, String(label || "").trim(), String(channelId || "").trim(), timestamp, timestamp);
   return db.prepare("SELECT * FROM watch_channels WHERE input = ?").get(cleanInput);
 }
 
@@ -475,6 +598,45 @@ export function listWatchChannels({ enabledOnly = false } = {}) {
       ORDER BY updated_at DESC, input
     `)
     .all();
+}
+
+function channelFromRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    input: row.input || "",
+    title: row.title || row.id,
+    handle: row.handle || "",
+    uploadsPlaylistId: row.uploads_playlist_id || "",
+    thumbnailUrl: row.thumbnail_url || "",
+    source: row.source || "api",
+    lastScannedAt: row.last_scanned_at || "",
+    uploadsSyncCursor: row.uploads_sync_cursor || "",
+    uploadsFullyScannedAt: row.uploads_fully_scanned_at || "",
+    uploadsLastCheckedAt: row.uploads_last_checked_at || "",
+  };
+}
+
+export function getCachedChannelForInput(input) {
+  const cleanInput = String(input || "").trim();
+  if (!cleanInput) return null;
+
+  const watchRow = db.prepare(`
+    SELECT ch.*
+    FROM watch_channels wc
+    JOIN channels ch ON ch.id = wc.channel_id
+    WHERE wc.input = ?
+    LIMIT 1
+  `).get(cleanInput);
+  if (watchRow) return channelFromRow(watchRow);
+
+  return channelFromRow(db.prepare(`
+    SELECT *
+    FROM channels
+    WHERE id = ? OR input = ?
+    ORDER BY updated_at DESC
+    LIMIT 1
+  `).get(cleanInput, cleanInput));
 }
 
 export function deleteWatchChannel(input) {
@@ -823,6 +985,99 @@ export function upsertVideo(video) {
   );
 }
 
+export function getChannelUploadState(channelId) {
+  const cleanChannelId = String(channelId || "").trim();
+  if (!cleanChannelId) return null;
+  return db.prepare(`
+    SELECT
+      uploads_sync_cursor,
+      uploads_fully_scanned_at,
+      uploads_last_checked_at
+    FROM channels
+    WHERE id = ?
+  `).get(cleanChannelId) || null;
+}
+
+export function updateChannelUploadCursor(channelId, cursor, { complete = false, checkedAt = nowIso() } = {}) {
+  const cleanChannelId = String(channelId || "").trim();
+  if (!cleanChannelId) return 0;
+  const cleanCursor = cursor ? JSON.stringify(cursor) : null;
+  const result = db.prepare(`
+    UPDATE channels
+    SET
+      uploads_sync_cursor = ?,
+      uploads_fully_scanned_at = CASE
+        WHEN ? THEN ?
+        ELSE uploads_fully_scanned_at
+      END,
+      uploads_last_checked_at = ?,
+      updated_at = ?
+    WHERE id = ?
+  `).run(
+    cleanCursor,
+    complete ? 1 : 0,
+    complete ? checkedAt : null,
+    checkedAt,
+    nowIso(),
+    cleanChannelId,
+  );
+  return result.changes || 0;
+}
+
+export function countVideosForChannel(channelId) {
+  const cleanChannelId = String(channelId || "").trim();
+  if (!cleanChannelId) return 0;
+  return db.prepare("SELECT count(*) AS count FROM videos WHERE channel_id = ?").get(cleanChannelId).count;
+}
+
+export function listVideoCommentCandidatesForChannel(channelId, { limit = Infinity } = {}) {
+  const cleanChannelId = String(channelId || "").trim();
+  if (!cleanChannelId) return [];
+  const rawLimit = Number(limit);
+  const hasLimit = Number.isFinite(rawLimit) && rawLimit > 0;
+  const sql = `
+    SELECT
+      v.id,
+      v.channel_id,
+      v.title,
+      v.url,
+      v.published_at,
+      v.last_comment_scan_at,
+      v.comment_sync_cursor,
+      count(c.id) AS comment_count
+    FROM videos v
+    LEFT JOIN comments c ON c.video_id = v.id
+    WHERE v.channel_id = ?
+    GROUP BY v.id
+    ORDER BY
+      CASE
+        WHEN v.comment_sync_cursor IS NOT NULL AND v.comment_sync_cursor <> '' THEN 0
+        WHEN v.last_comment_scan_at IS NULL OR v.last_comment_scan_at = '' THEN 1
+        ELSE 2
+      END,
+      COALESCE(v.last_comment_scan_at, ''),
+      COALESCE(v.published_at, '') DESC
+    ${hasLimit ? "LIMIT ?" : ""}
+  `;
+  const rows = hasLimit
+    ? db.prepare(sql).all(cleanChannelId, Math.floor(rawLimit))
+    : db.prepare(sql).all(cleanChannelId);
+  return rows.map((row) => ({
+    video: {
+      id: row.id,
+      channelId: row.channel_id,
+      title: row.title || row.id,
+      url: row.url || commentUrl(row.id),
+      publishedAt: row.published_at || "",
+    },
+    state: {
+      last_comment_scan_at: row.last_comment_scan_at || "",
+      comment_sync_cursor: row.comment_sync_cursor || "",
+      comment_count: row.comment_count || 0,
+    },
+  }));
+}
+
 export function getVideoCommentState(videoId) {
   const cleanVideoId = String(videoId || "").trim();
   if (!cleanVideoId) return null;
@@ -862,27 +1117,44 @@ export function updateVideoCommentCursor(videoId, cursor) {
   return result.changes || 0;
 }
 
-export function upsertComment(comment) {
-  const timestamp = nowIso();
-  db.prepare(`
-    INSERT INTO comments (
-      id, video_id, channel_id, author, author_channel_url, text, like_count,
-      published_at, updated_at, parent_id, source, fetched_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      video_id = excluded.video_id,
-      channel_id = excluded.channel_id,
-      author = excluded.author,
-      author_channel_url = excluded.author_channel_url,
-      text = excluded.text,
-      like_count = excluded.like_count,
-      published_at = excluded.published_at,
-      updated_at = excluded.updated_at,
-      parent_id = excluded.parent_id,
-      source = excluded.source,
-      fetched_at = excluded.fetched_at
-  `).run(
+let commentStatements = null;
+
+function getCommentStatements() {
+  if (!commentStatements) {
+    commentStatements = {
+      upsert: db.prepare(`
+        INSERT INTO comments (
+          id, video_id, channel_id, author, author_channel_url, text, like_count,
+          published_at, updated_at, parent_id, source, fetched_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          video_id = excluded.video_id,
+          channel_id = excluded.channel_id,
+          author = excluded.author,
+          author_channel_url = excluded.author_channel_url,
+          text = excluded.text,
+          like_count = excluded.like_count,
+          published_at = excluded.published_at,
+          updated_at = excluded.updated_at,
+          parent_id = excluded.parent_id,
+          source = excluded.source,
+          fetched_at = excluded.fetched_at
+        RETURNING rowid
+      `),
+      deleteFtsByRowid: db.prepare("DELETE FROM comment_fts WHERE rowid = ?"),
+      insertFts: db.prepare(`
+        INSERT INTO comment_fts (rowid, text, comment_id, video_id, channel_id)
+        VALUES (?, ?, ?, ?, ?)
+      `),
+    };
+  }
+  return commentStatements;
+}
+
+export function upsertComment(comment, { fetchedAt = nowIso() } = {}) {
+  const statements = getCommentStatements();
+  const row = statements.upsert.get(
     comment.id,
     comment.videoId,
     comment.channelId,
@@ -894,28 +1166,36 @@ export function upsertComment(comment) {
     comment.updatedAt || null,
     comment.parentId || null,
     comment.source || "api",
-    timestamp,
+    fetchedAt,
   );
+  const commentRowid = row?.rowid;
+  statements.deleteFtsByRowid.run(commentRowid);
+  statements.insertFts.run(commentRowid, comment.text, comment.id, comment.videoId, comment.channelId);
+  return commentRowid;
+}
 
-  db.prepare("DELETE FROM comment_fts WHERE comment_id = ?").run(comment.id);
-  db.prepare(`
-    INSERT INTO comment_fts (text, comment_id, video_id, channel_id)
-    VALUES (?, ?, ?, ?)
-  `).run(comment.text, comment.id, comment.videoId, comment.channelId);
+export function upsertComments(comments = []) {
+  const fetchedAt = nowIso();
+  return withDbTransaction(() => {
+    for (const comment of comments) upsertComment(comment, { fetchedAt });
+    return comments.length;
+  });
 }
 
 export function deleteStaleCommentsForVideo(videoId, fetchedSince) {
-  db.prepare(`
-    DELETE FROM comment_fts
-    WHERE comment_id IN (
-      SELECT id FROM comments WHERE video_id = ? AND fetched_at < ?
-    )
-  `).run(videoId, fetchedSince);
-  const result = db.prepare(`
-    DELETE FROM comments
-    WHERE video_id = ? AND fetched_at < ?
-  `).run(videoId, fetchedSince);
-  return result.changes || 0;
+  return withDbTransaction(() => {
+    db.prepare(`
+      DELETE FROM comment_fts
+      WHERE rowid IN (
+        SELECT rowid FROM comments WHERE video_id = ? AND fetched_at < ?
+      )
+    `).run(videoId, fetchedSince);
+    const result = db.prepare(`
+      DELETE FROM comments
+      WHERE video_id = ? AND fetched_at < ?
+    `).run(videoId, fetchedSince);
+    return result.changes || 0;
+  });
 }
 
 export function startRun({
@@ -978,6 +1258,19 @@ export function updateRun(id, patch) {
     patch.quotaUnits ?? current.quota_units,
     id,
   );
+}
+
+export function markInterruptedRuns(message = "Interrupted by server restart.") {
+  const timestamp = nowIso();
+  const result = db.prepare(`
+    UPDATE search_runs
+    SET
+      completed_at = COALESCE(completed_at, ?),
+      status = 'interrupted',
+      message = COALESCE(NULLIF(message, ''), ?)
+    WHERE status = 'running'
+  `).run(timestamp, message);
+  return result.changes || 0;
 }
 
 export function insertMatch(runId, commentId, term, matchedText) {
@@ -1090,12 +1383,12 @@ export function searchComments(query, { regexMode = false, limit = 100 } = {}) {
   const tokens = parseSearchTokens(cleanQuery);
   const rows = db.prepare(`
     SELECT
-      f.comment_id, f.video_id, f.channel_id, c.author, c.text, c.like_count,
+      c.id AS comment_id, c.video_id, c.channel_id, c.author, c.text, c.like_count,
       c.published_at, v.title AS video_title, ch.title AS channel_title
     FROM comment_fts f
-    JOIN comments c ON c.id = f.comment_id
-    JOIN videos v ON v.id = f.video_id
-    JOIN channels ch ON ch.id = f.channel_id
+    JOIN comments c ON c.rowid = f.rowid
+    JOIN videos v ON v.id = c.video_id
+    JOIN channels ch ON ch.id = c.channel_id
     WHERE comment_fts MATCH ?
     ORDER BY rank
     LIMIT ?
@@ -1239,7 +1532,7 @@ export function quotaEstimate(now = new Date(), extraRuns = []) {
 
   const runs = [...runMap.values()].sort((left, right) => String(right.started_at).localeCompare(String(left.started_at)));
   const usedUnits = runs.reduce((total, run) => total + Number(run.quota_units || 0), 0);
-  const dailyLimitUnits = Math.max(1, Math.floor(Number(YOUTUBE_DAILY_QUOTA_UNITS) || 10000));
+  const dailyLimitUnits = dailyQuotaLimitUnits();
   return {
     source: "local-runs",
     estimated: true,

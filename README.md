@@ -14,14 +14,30 @@ not usually expose stable public APIs.
 - Node.js 24+
 - A YouTube Data API key
 
-Copy `.env.example` to `.env` and set `YOUTUBE_API_KEY`.
+Node 24 is required because the app uses the built-in `node:sqlite` module.
+
+## Run Locally
+
+Copy `.env.example` to `.env` and set `YOUTUBE_API_KEY` to a YouTube Data API
+key with access to the YouTube Data API v3.
 
 ```bash
 cp .env.example .env
 npm start
 ```
 
-Open <http://127.0.0.1:3333>.
+The default local URL is <http://127.0.0.1:3333>. If `.env` sets a different
+`PORT`, use the URL printed by `npm start` instead. The app reads `.env`
+automatically at startup.
+
+Useful local settings:
+
+- `YOUTUBE_API_KEY`: required for syncing comments from YouTube.
+- `YT_COMMENT_SEARCH_DATA_DIR`: directory for the SQLite database and local app
+  data. Defaults to `./data`.
+- `HOST`: bind address. Defaults to `127.0.0.1` for local-only access.
+- `PORT`: web server port. Defaults to `3333`.
+- `APP_BASE_URL`: public browser URL used for OAuth redirect URLs.
 
 Create an account in the web UI to keep your match sets separate from other
 users. Each match set has its own terms and logic mode:
@@ -109,16 +125,24 @@ convert them to a handle or channel ID.
   timestamps, and new comments. Full per-video syncs also remove stale local
   comments that no longer appear in the API.
 - The Backfill panel can run a terms-free archive sync across all saved
-  channels. It lists uploads first, fetches top-level comments in 10-comment
-  batches for as many unfinished videos as possible, resumes each video's next
-  batch on later runs, then refreshes already-filled videos after initial
-  coverage is complete. It uses a configurable request delay and pauses at the
-  configured quota budget.
+  channels. It caches resolved channel IDs, checks recent uploads, incrementally
+  discovers older uploads, then builds the comment queue from local videos.
+  Backfill fetches the first top-level comment page in 10-comment batches and
+  resumes continuation pages in up to 100-comment batches, then refreshes
+  already-filled videos after initial coverage is complete. It uses a
+  configurable request delay and pauses when the current Pacific Time quota day
+  reaches the configured daily quota cap.
 - The Backfill panel also shows a local daily quota estimate for the current
   Pacific Time quota day. Set `YOUTUBE_DAILY_QUOTA_UNITS` if Google grants the
   project a non-default daily limit. Google Cloud Console remains the source of
   truth when other apps or API keys share the same project quota.
 - API calls are sequential to keep quota and failure behavior predictable.
+  Transient network, rate-limit, and YouTube 5xx failures are retried up to
+  three times with a 30-second timeout per attempt; every attempt is included in
+  the local quota estimate.
+- `data/app.log` rotates at 32 MiB with three backups, and the web log viewer
+  reads only a bounded tail. Override the defaults with
+  `YT_COMMENT_SEARCH_LOG_MAX_BYTES` and `YT_COMMENT_SEARCH_LOG_BACKUP_COUNT`.
 - Scan results are cached in SQLite, so local searches are fast after comments
   have been fetched once.
 - Regex mode is supported for matching and local search, but patterns are capped
@@ -126,7 +150,26 @@ convert them to a handle or channel ID.
 
 ## Oracle Cloud Free
 
-The app is VM-friendly: it uses Node.js and local SQLite only. For Oracle Cloud
-Infrastructure Always Free, copy `.env.oracle-free.example` to `.env`, set
-`HOST=0.0.0.0`, and keep `YT_COMMENT_SEARCH_DATA_DIR` on persistent storage.
-See `deploy/oracle-cloud-free.md`.
+The app is VM-friendly: it uses Node.js, local SQLite, static browser assets,
+and outbound HTTPS calls to the YouTube Data API. It does not require a separate
+database server.
+
+For Oracle Cloud Infrastructure, start with `deploy/oracle-cloud-free.md`.
+At a high level:
+
+- Create an OCI VM with a public IP address, or put it behind an OCI load
+  balancer/reverse proxy.
+- Install Node.js 24+ on the VM and clone this repo.
+- Copy `.env.oracle-free.example` to `.env`.
+- Set `HOST=0.0.0.0` so the VM can accept external traffic.
+- Set `APP_BASE_URL` to the public URL users open in their browser.
+- Keep `YT_COMMENT_SEARCH_DATA_DIR` on storage that will survive app restarts
+  and is included in backups.
+- Run with `npm start` for a manual smoke test.
+- Install or adapt `deploy/yt-comment-search.service` for a long-running
+  `systemd` service.
+- Open the app's TCP port in both OCI networking rules and the VM firewall, or
+  expose only ports 80/443 through a reverse proxy with HTTPS.
+
+For a public deployment, prefer HTTPS. Set `SESSION_COOKIE_SECURE=true` only
+when the browser reaches the app over HTTPS.

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { YouTubeApi } from "../src/youtube-api.js";
+import { QuotaBudgetReached, YouTubeApi } from "../src/youtube-api.js";
 
 class FakeYouTubeApi extends YouTubeApi {
   constructor(pages) {
@@ -27,6 +27,21 @@ function commentThread(id) {
           textOriginal: `comment ${id}`,
         },
       },
+    },
+  };
+}
+
+function response({ status = 200, payload = {}, headers = {} } = {}) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: {
+      get(name) {
+        return headers[String(name).toLowerCase()] || null;
+      },
+    },
+    async json() {
+      return payload;
     },
   };
 }
@@ -70,4 +85,129 @@ test("listComments returns and resumes ten-comment batch cursors", async () => {
   assert.equal(secondResult.comments.length, 1);
   assert.equal(secondResult.complete, true);
   assert.equal(secondResult.cursor, null);
+});
+
+test("request treats a zero quota budget as exhausted", async () => {
+  const youtube = new YouTubeApi("test-api-key", { quotaBudgetUnits: 0 });
+
+  await assert.rejects(
+    () => youtube.request("channels", { part: "snippet", id: "channel-1" }),
+    QuotaBudgetReached,
+  );
+  assert.equal(youtube.quotaUnits, 0);
+});
+
+test("request retries a transient network failure", async () => {
+  let requestCount = 0;
+  const youtube = new YouTubeApi("test-api-key", {
+    maxRequestRetries: 2,
+    retryBaseDelayMs: 0,
+    fetchImpl: async () => {
+      requestCount += 1;
+      if (requestCount === 1) throw new TypeError("fetch failed");
+      return response({ payload: { items: [{ id: "channel-1" }] } });
+    },
+  });
+
+  const payload = await youtube.request("channels", { part: "snippet", id: "channel-1" });
+
+  assert.equal(payload.items[0].id, "channel-1");
+  assert.equal(requestCount, 2);
+  assert.equal(youtube.quotaUnits, 2);
+});
+
+test("request retries stay inside the configured quota budget", async () => {
+  let requestCount = 0;
+  const youtube = new YouTubeApi("test-api-key", {
+    quotaBudgetUnits: 1,
+    maxRequestRetries: 2,
+    retryBaseDelayMs: 0,
+    fetchImpl: async () => {
+      requestCount += 1;
+      throw new TypeError("fetch failed");
+    },
+  });
+
+  await assert.rejects(
+    () => youtube.request("channels", { part: "snippet", id: "channel-1" }),
+    QuotaBudgetReached,
+  );
+  assert.equal(requestCount, 1);
+  assert.equal(youtube.quotaUnits, 1);
+});
+
+test("request retries retryable YouTube server errors", async () => {
+  let requestCount = 0;
+  const youtube = new YouTubeApi("test-api-key", {
+    maxRequestRetries: 1,
+    retryBaseDelayMs: 0,
+    fetchImpl: async () => {
+      requestCount += 1;
+      if (requestCount === 1) {
+        return response({
+          status: 503,
+          payload: { error: { message: "Backend unavailable", errors: [{ reason: "backendError" }] } },
+        });
+      }
+      return response({ payload: { items: [] } });
+    },
+  });
+
+  await youtube.request("commentThreads", { part: "snippet", videoId: "video-1" });
+
+  assert.equal(requestCount, 2);
+  assert.equal(youtube.quotaUnits, 2);
+});
+
+test("request does not retry a permanent YouTube error", async () => {
+  let requestCount = 0;
+  const youtube = new YouTubeApi("test-api-key", {
+    maxRequestRetries: 3,
+    retryBaseDelayMs: 0,
+    fetchImpl: async () => {
+      requestCount += 1;
+      return response({
+        status: 403,
+        payload: { error: { message: "Comments disabled", errors: [{ reason: "commentsDisabled" }] } },
+      });
+    },
+  });
+
+  await assert.rejects(
+    () => youtube.request("commentThreads", { part: "snippet", videoId: "video-1" }),
+    /Comments disabled/,
+  );
+  assert.equal(requestCount, 1);
+  assert.equal(youtube.quotaUnits, 1);
+});
+
+test("listUploadPage returns videos and a resumable cursor", async () => {
+  const youtube = new FakeYouTubeApi([
+    {
+      items: [
+        {
+          contentDetails: {
+            videoId: "video-1",
+            videoPublishedAt: "2026-01-01T00:00:00.000Z",
+          },
+          snippet: {
+            title: "First upload",
+          },
+        },
+      ],
+      nextPageToken: "next-page",
+    },
+  ]);
+
+  const result = await youtube.listUploadPage({
+    id: "UCtest",
+    title: "Test channel",
+    uploadsPlaylistId: "UUtest",
+  }, { maxResults: 25 });
+
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.cursor, { pageToken: "next-page" });
+  assert.equal(result.videos[0].id, "video-1");
+  assert.equal(result.videos[0].channelId, "UCtest");
+  assert.equal(youtube.calls[0].params.maxResults, 25);
 });

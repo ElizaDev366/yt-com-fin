@@ -2,6 +2,16 @@ import { log } from "./logger.js";
 import { commentUrl } from "./utils.js";
 
 const API_ROOT = "https://www.googleapis.com/youtube/v3";
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_REQUEST_RETRIES = 3;
+const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+const RETRYABLE_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
+const RETRYABLE_REASONS = new Set([
+  "backenderror",
+  "internalerror",
+  "ratelimitexceeded",
+  "userratelimitexceeded",
+]);
 
 export class YouTubeApiError extends Error {
   constructor(message, status, payload) {
@@ -90,6 +100,19 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function retryAfterMs(response) {
+  const value = response?.headers?.get?.("retry-after");
+  if (!value) return 0;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? Math.max(0, timestamp - Date.now()) : 0;
+}
+
+function retryableApiError(error) {
+  return RETRYABLE_STATUS_CODES.has(error.status) || RETRYABLE_REASONS.has(String(error.reason || "").toLowerCase());
+}
+
 function commentFromSnippet(commentId, snippet, videoId, parentId = null) {
   if (!commentId || (!snippet.textOriginal && !snippet.textDisplay)) return null;
   return {
@@ -106,6 +129,18 @@ function commentFromSnippet(commentId, snippet, videoId, parentId = null) {
   };
 }
 
+function uploadVideoFromItem(item, channelId) {
+  const videoId = item.contentDetails?.videoId;
+  if (!videoId) return null;
+  return {
+    id: videoId,
+    channelId,
+    title: item.snippet?.title || videoId,
+    publishedAt: item.contentDetails?.videoPublishedAt || item.snippet?.publishedAt || "",
+    url: commentUrl(videoId),
+  };
+}
+
 function requestParamsForLog(params = {}) {
   return Object.fromEntries(
     Object.entries(params)
@@ -118,43 +153,34 @@ function requestParamsForLog(params = {}) {
 }
 
 export class YouTubeApi {
-  constructor(apiKey, { quotaBudgetUnits = Infinity, requestDelayMs = 0 } = {}) {
+  constructor(apiKey, {
+    quotaBudgetUnits = Infinity,
+    requestDelayMs = 0,
+    requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    maxRequestRetries = DEFAULT_MAX_REQUEST_RETRIES,
+    retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
+    fetchImpl = globalThis.fetch,
+  } = {}) {
     if (!apiKey) {
       throw new Error("Set YOUTUBE_API_KEY in .env before scanning.");
     }
+    if (typeof fetchImpl !== "function") {
+      throw new Error("A fetch implementation is required for YouTube requests.");
+    }
     this.apiKey = apiKey;
     this.quotaUnits = 0;
-    this.quotaBudgetUnits = Number(quotaBudgetUnits) || Infinity;
+    const quotaBudgetNumber = Number(quotaBudgetUnits);
+    this.quotaBudgetUnits = Number.isFinite(quotaBudgetNumber)
+      ? Math.max(0, quotaBudgetNumber)
+      : Infinity;
     this.requestDelayMs = Math.max(0, Number(requestDelayMs) || 0);
+    this.requestTimeoutMs = Math.max(1, Number(requestTimeoutMs) || DEFAULT_REQUEST_TIMEOUT_MS);
+    this.maxRequestRetries = Math.max(0, Math.min(10, Math.floor(Number(maxRequestRetries) || 0)));
+    this.retryBaseDelayMs = Math.max(0, Number(retryBaseDelayMs) || 0);
+    this.fetchImpl = fetchImpl;
   }
 
   async request(resource, params, quotaUnits = 1) {
-    if (this.quotaUnits + quotaUnits > this.quotaBudgetUnits) {
-      log("youtube.quota.paused-before-request", {
-        resource,
-        quotaUnits: this.quotaUnits,
-        requestCost: quotaUnits,
-        quotaBudgetUnits: this.quotaBudgetUnits,
-      });
-      throw new QuotaBudgetReached(
-        `Quota budget reached before ${resource}.`,
-        this.quotaUnits,
-        this.quotaBudgetUnits,
-      );
-    }
-    if (this.requestDelayMs > 0 && this.quotaUnits > 0) {
-      await delay(this.requestDelayMs);
-    }
-    const started = Date.now();
-    const nextQuotaUnits = this.quotaUnits + quotaUnits;
-    log("youtube.request.start", {
-      resource,
-      requestCost: quotaUnits,
-      nextQuotaUnits,
-      quotaBudgetUnits: this.quotaBudgetUnits,
-      params: requestParamsForLog(params),
-    });
-    this.quotaUnits += quotaUnits;
     const url = new URL(`${API_ROOT}/${resource}`);
     for (const [key, value] of Object.entries(params)) {
       if (value !== undefined && value !== null && value !== "") {
@@ -163,41 +189,117 @@ export class YouTubeApi {
     }
     url.searchParams.set("key", this.apiKey);
 
-    let response;
-    try {
-      response = await fetch(url);
-    } catch (error) {
-      log("youtube.request.network-error", {
+    const maxAttempts = this.maxRequestRetries + 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (this.quotaUnits + quotaUnits > this.quotaBudgetUnits) {
+        log("youtube.quota.paused-before-request", {
+          resource,
+          quotaUnits: this.quotaUnits,
+          requestCost: quotaUnits,
+          quotaBudgetUnits: this.quotaBudgetUnits,
+          attempt,
+          maxAttempts,
+        });
+        throw new QuotaBudgetReached(
+          `Quota budget reached before ${resource}.`,
+          this.quotaUnits,
+          this.quotaBudgetUnits,
+        );
+      }
+      if (this.requestDelayMs > 0 && this.quotaUnits > 0) {
+        await delay(this.requestDelayMs);
+      }
+
+      const started = Date.now();
+      const nextQuotaUnits = this.quotaUnits + quotaUnits;
+      log("youtube.request.start", {
         resource,
-        durationMs: Date.now() - started,
-        quotaUnits: this.quotaUnits,
-        message: error.message,
-        error,
+        requestCost: quotaUnits,
+        nextQuotaUnits,
+        quotaBudgetUnits: this.quotaBudgetUnits,
+        attempt,
+        maxAttempts,
+        params: requestParamsForLog(params),
       });
-      throw error;
-    }
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const message = payload?.error?.message || `YouTube API returned ${response.status}`;
-      log("youtube.request.error", {
+      this.quotaUnits += quotaUnits;
+
+      let response;
+      let payload;
+      try {
+        response = await this.fetchImpl(url, {
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
+        });
+        payload = await response.json();
+      } catch (error) {
+        const willRetry = attempt < maxAttempts;
+        log("youtube.request.network-error", {
+          resource,
+          durationMs: Date.now() - started,
+          quotaUnits: this.quotaUnits,
+          attempt,
+          maxAttempts,
+          willRetry,
+          message: error.message,
+          error,
+        });
+        if (!willRetry) throw error;
+        const retryDelayMs = this.retryBaseDelayMs * (2 ** (attempt - 1));
+        log("youtube.request.retry", {
+          resource,
+          attempt,
+          nextAttempt: attempt + 1,
+          delayMs: retryDelayMs,
+          reason: error.message,
+        });
+        if (retryDelayMs > 0) await delay(retryDelayMs);
+        continue;
+      }
+
+      if (!response.ok) {
+        const message = payload?.error?.message || `YouTube API returned ${response.status}`;
+        const apiError = new YouTubeApiError(message, response.status, payload);
+        const willRetry = attempt < maxAttempts && retryableApiError(apiError);
+        log("youtube.request.error", {
+          resource,
+          status: response.status,
+          durationMs: Date.now() - started,
+          quotaUnits: this.quotaUnits,
+          reason: apiError.reason,
+          attempt,
+          maxAttempts,
+          willRetry,
+          message,
+        });
+        if (!willRetry) throw apiError;
+        const retryDelayMs = Math.max(
+          retryAfterMs(response),
+          this.retryBaseDelayMs * (2 ** (attempt - 1)),
+        );
+        log("youtube.request.retry", {
+          resource,
+          attempt,
+          nextAttempt: attempt + 1,
+          delayMs: retryDelayMs,
+          reason: apiError.reason || message,
+        });
+        if (retryDelayMs > 0) await delay(retryDelayMs);
+        continue;
+      }
+
+      log("youtube.request.ok", {
         resource,
         status: response.status,
         durationMs: Date.now() - started,
         quotaUnits: this.quotaUnits,
-        reason: payload?.error?.errors?.[0]?.reason || payload?.error?.status || "",
-        message,
+        attempt,
+        maxAttempts,
+        itemCount: Array.isArray(payload.items) ? payload.items.length : undefined,
+        hasNextPageToken: Boolean(payload.nextPageToken),
       });
-      throw new YouTubeApiError(message, response.status, payload);
+      return payload;
     }
-    log("youtube.request.ok", {
-      resource,
-      status: response.status,
-      durationMs: Date.now() - started,
-      quotaUnits: this.quotaUnits,
-      itemCount: Array.isArray(payload.items) ? payload.items.length : undefined,
-      hasNextPageToken: Boolean(payload.nextPageToken),
-    });
-    return payload;
+
+    throw new Error(`YouTube request failed after ${maxAttempts} attempts.`);
   }
 
   async resolveChannel(input) {
@@ -231,35 +333,41 @@ export class YouTubeApi {
   async listUploads(channel, maxVideos = 50, onPage = () => {}) {
     const videos = [];
     const limit = apiLimit(maxVideos, 50);
+    let pageToken = "";
+    while (videos.length < limit) {
+      const page = await this.listUploadPage(channel, {
+        pageToken,
+        maxResults: Math.min(50, limit - videos.length),
+      });
+      videos.push(...page.videos);
+      onPage({ count: videos.length, channel });
+      pageToken = page.cursor?.pageToken || "";
+      if (!pageToken) break;
+    }
+    return Number.isFinite(limit) ? videos.slice(0, limit) : videos;
+  }
+
+  async listUploadPage(channel, { pageToken = "", maxResults = 50 } = {}) {
     const playlistId =
       channel.uploadsPlaylistId ||
       (channel.id?.startsWith("UC") ? `UU${channel.id.slice(2)}` : "");
     if (!playlistId) throw new Error(`No uploads playlist found for ${channel.title || channel.id}.`);
 
-    let pageToken = "";
-    while (videos.length < limit) {
-      const payload = await this.request("playlistItems", {
-        part: "snippet,contentDetails",
-        playlistId,
-        maxResults: Math.min(50, limit - videos.length),
-        pageToken,
-      });
-      for (const item of payload.items || []) {
-        const videoId = item.contentDetails?.videoId;
-        if (!videoId) continue;
-        videos.push({
-          id: videoId,
-          channelId: channel.id,
-          title: item.snippet?.title || videoId,
-          publishedAt: item.contentDetails?.videoPublishedAt || item.snippet?.publishedAt || "",
-          url: commentUrl(videoId),
-        });
-      }
-      onPage({ count: videos.length, channel });
-      pageToken = payload.nextPageToken || "";
-      if (!pageToken) break;
-    }
-    return Number.isFinite(limit) ? videos.slice(0, limit) : videos;
+    const payload = await this.request("playlistItems", {
+      part: "snippet,contentDetails",
+      playlistId,
+      maxResults: Math.max(1, Math.min(Number(maxResults) || 50, 50)),
+      pageToken,
+    });
+    const videos = (payload.items || [])
+      .map((item) => uploadVideoFromItem(item, channel.id))
+      .filter(Boolean);
+    const nextPageToken = payload.nextPageToken || "";
+    return {
+      videos,
+      cursor: nextPageToken ? { pageToken: nextPageToken } : null,
+      complete: !nextPageToken,
+    };
   }
 
   async listCommentReplies(parentId, maxReplies = Infinity, videoId = "") {

@@ -1,8 +1,12 @@
 import {
+  countVideosForChannel,
   deleteStaleCommentsForVideo,
+  getCachedChannelForInput,
+  getChannelUploadState,
   getVideoCommentState,
   insertMatch,
   insertVideoMatch,
+  listVideoCommentCandidatesForChannel,
   listWatchChannels,
   listWatchTerms,
   markVideoCommentScan,
@@ -10,10 +14,12 @@ import {
   saveWatchTerm,
   startRun,
   updateRun,
+  updateChannelUploadCursor,
   updateVideoCommentCursor,
   upsertChannel,
   upsertComment,
   upsertVideo,
+  withDbTransaction,
 } from "./db.js";
 import { planBackfillCommentQueue } from "./backfill-plan.js";
 import { YOUTUBE_API_KEY } from "./config.js";
@@ -22,7 +28,9 @@ import { compileMatchers, findTermMatches, normalizeTerms } from "./query.js";
 import { unique, nowIso } from "./utils.js";
 import { QuotaBudgetReached, YouTubeApi, YouTubeApiError } from "./youtube-api.js";
 
-const BACKFILL_COMMENT_BATCH_SIZE = 10;
+const BACKFILL_INITIAL_COMMENT_BATCH_SIZE = 10;
+const BACKFILL_CONTINUATION_COMMENT_BATCH_SIZE = 100;
+const BACKFILL_UPLOAD_PAGE_SIZE = 50;
 
 function scanLimit(value, fallback) {
   if (value === Infinity) return Infinity;
@@ -91,21 +99,95 @@ function commentCursorForState(state, startedAt) {
 }
 
 function saveCommentsForVideo({ comments, channel, video, matchers, matchMode, runId, totals }) {
-  for (const comment of comments) {
-    upsertComment({
-      ...comment,
-      channelId: channel.id,
-      videoId: video.id,
-    });
+  let matchesFound = 0;
+  const fetchedAt = nowIso();
+  withDbTransaction(() => {
+    for (const comment of comments) {
+      upsertComment({
+        ...comment,
+        channelId: channel.id,
+        videoId: video.id,
+      }, { fetchedAt });
 
-    const matchedTerms = logicalMatches(comment.text, matchers, matchMode);
-    for (const term of matchedTerms) {
-      insertMatch(runId, comment.id, term, comment.text);
+      const matchedTerms = logicalMatches(comment.text, matchers, matchMode);
+      for (const term of matchedTerms) {
+        insertMatch(runId, comment.id, term, comment.text);
+      }
+      matchesFound += matchedTerms.length;
     }
-    totals.matchesFound += matchedTerms.length;
+  });
+
+  totals.matchesFound += matchesFound;
+  totals.commentsScanned += comments.length;
+}
+
+function persistUploadVideos(videos, channel) {
+  if (!videos.length) return;
+  withDbTransaction(() => {
+    for (const video of videos) {
+      upsertVideo({
+        ...video,
+        channelId: channel.id,
+      });
+    }
+  });
+}
+
+function backfillCommentLimit(cappedComments, state) {
+  const hasCursor = Boolean(parseCommentCursor(state?.comment_sync_cursor));
+  const batchSize = hasCursor ? BACKFILL_CONTINUATION_COMMENT_BATCH_SIZE : BACKFILL_INITIAL_COMMENT_BATCH_SIZE;
+  return Math.min(cappedComments, batchSize);
+}
+
+async function discoverBackfillUploads({ youtube, channel, cappedVideos, totals, onProgress }) {
+  const uploadLimit = Math.min(
+    Number.isFinite(cappedVideos) ? cappedVideos : BACKFILL_UPLOAD_PAGE_SIZE,
+    BACKFILL_UPLOAD_PAGE_SIZE,
+  );
+  if (!Number.isFinite(uploadLimit) || uploadLimit <= 0) return;
+
+  progress(onProgress, {
+    phase: "list-videos",
+    message: `Checking recent uploads for ${channel.title}`,
+    channel,
+    totals: { ...totals, quotaUnits: youtube.quotaUnits },
+  });
+
+  const recentPage = await youtube.listUploadPage(channel, { maxResults: uploadLimit });
+  persistUploadVideos(recentPage.videos, channel);
+  totals.quotaUnits = youtube.quotaUnits;
+  progress(onProgress, {
+    phase: "list-videos",
+    message: `Found ${recentPage.videos.length} recent upload${recentPage.videos.length === 1 ? "" : "s"} for ${channel.title}`,
+    channel,
+    totals: { ...totals, quotaUnits: youtube.quotaUnits },
+  });
+
+  const uploadState = getChannelUploadState(channel.id);
+  if (uploadState?.uploads_fully_scanned_at) {
+    updateChannelUploadCursor(channel.id, null, { complete: true });
+    return;
   }
 
-  totals.commentsScanned += comments.length;
+  const savedCursor = parseCommentCursor(uploadState?.uploads_sync_cursor);
+  if (!savedCursor) {
+    updateChannelUploadCursor(channel.id, recentPage.cursor, { complete: recentPage.complete });
+    return;
+  }
+
+  progress(onProgress, {
+    phase: "list-videos",
+    message: `Continuing upload discovery for ${channel.title}`,
+    channel,
+    totals: { ...totals, quotaUnits: youtube.quotaUnits },
+  });
+  const historicalPage = await youtube.listUploadPage(channel, {
+    pageToken: savedCursor.pageToken,
+    maxResults: uploadLimit,
+  });
+  persistUploadVideos(historicalPage.videos, channel);
+  updateChannelUploadCursor(channel.id, historicalPage.cursor, { complete: historicalPage.complete });
+  totals.quotaUnits = youtube.quotaUnits;
 }
 
 async function syncVideoComments({
@@ -288,8 +370,8 @@ export async function scanChannels({
     regexMode,
     matchMode: normalizedMatchMode,
   });
-  const backfillCommentBatchLimit = Math.min(cappedComments, BACKFILL_COMMENT_BATCH_SIZE);
   const backfillCandidates = [];
+  const seenChannelIds = new Set();
 
   try {
     for (const input of channelsToScan) {
@@ -306,17 +388,72 @@ export async function scanChannels({
           totals,
         });
 
-        const channel = await youtube.resolveChannel(input);
+        let channel = getCachedChannelForInput(input);
+        const cachedChannel = Boolean(channel?.uploadsPlaylistId || channel?.id?.startsWith("UC"));
+        if (!cachedChannel) {
+          channel = await youtube.resolveChannel(input);
+        }
         upsertChannel(channel);
-        saveWatchChannel(input, channel.title);
+        saveWatchChannel(input, channel.title, channel.id);
         log("scan.channel.resolved", {
           runId,
           input,
           channelId: channel.id,
           channelTitle: channel.title,
           uploadsPlaylistId: channel.uploadsPlaylistId,
+          cached: cachedChannel,
           quotaUnits: youtube.quotaUnits,
         });
+
+        if (seenChannelIds.has(channel.id)) {
+          totals.channelsScanned += 1;
+          totals.channelsSkipped += 1;
+          totals.quotaUnits = youtube.quotaUnits;
+          totals.message = `Skipped duplicate channel ${channel.title || channel.id}.`;
+          updateRun(runId, {
+            videosScanned: totals.videosScanned,
+            commentsScanned: totals.commentsScanned,
+            matchesFound: totals.matchesFound,
+            quotaUnits: totals.quotaUnits,
+            message: totals.message,
+          });
+          progress(onProgress, {
+            phase: "skip-channel",
+            message: totals.message,
+            channel,
+            totals,
+          });
+          continue;
+        }
+        seenChannelIds.add(channel.id);
+
+        if (shouldCoverageFirst) {
+          await discoverBackfillUploads({
+            youtube,
+            channel,
+            cappedVideos,
+            totals,
+            onProgress,
+          });
+          const channelCandidates = listVideoCommentCandidatesForChannel(channel.id, { limit: cappedVideos });
+          backfillCandidates.push(
+            ...channelCandidates.map((item) => ({
+              ...item,
+              channel,
+            })),
+          );
+          totals.quotaUnits = youtube.quotaUnits;
+          totals.channelsScanned += 1;
+          log("scan.channel.backfill-candidates", {
+            runId,
+            channelId: channel.id,
+            channelTitle: channel.title,
+            knownVideos: countVideosForChannel(channel.id),
+            candidates: channelCandidates.length,
+            quotaUnits: youtube.quotaUnits,
+          });
+          continue;
+        }
 
         progress(onProgress, {
           phase: "list-videos",
@@ -350,15 +487,6 @@ export async function scanChannels({
           };
           const state = getVideoCommentState(video.id);
           upsertVideo(videoWithChannel);
-
-          if (shouldCoverageFirst) {
-            backfillCandidates.push({
-              channel,
-              video: videoWithChannel,
-              state,
-            });
-            continue;
-          }
 
           const matchedTitleTerms = logicalMatches(video.title, matchers, normalizedMatchMode);
           for (const term of matchedTitleTerms) {
@@ -424,17 +552,18 @@ export async function scanChannels({
         : "";
       progress(onProgress, {
         phase: plan.phase,
-        message: `Backfill queued ${plan.items.length} video${plan.items.length === 1 ? "" : "s"} for ${backfillCommentBatchLimit}-comment batches${skippedMessage}.`,
+        message: `Backfill queued ${plan.items.length} video${plan.items.length === 1 ? "" : "s"} for adaptive comment batches${skippedMessage}.`,
         totals: { ...totals, quotaUnits: youtube.quotaUnits },
       });
 
       for (const item of plan.items) {
+        const commentLimit = backfillCommentLimit(cappedComments, item.state);
         await syncVideoComments({
           youtube,
           runId,
           channel: item.channel,
           video: item.video,
-          cappedComments: backfillCommentBatchLimit,
+          cappedComments: commentLimit,
           matchers,
           matchMode: normalizedMatchMode,
           totals,
