@@ -64,3 +64,11 @@ test("Google-only auth mode disables local auth and hides other providers", asyn
   assert.equal(config.localAuthEnabled, false);
   assert.deepEqual(config.ssoProviders, [{ id: "google", label: "Google" }]);
 });
+
+test("backfill controls require an authenticated user even before bootstrap", async () => {
+  const backfillResponse = await fetch(appUrl("/api/backfill"));
+  const runResponse = await fetch(appUrl("/api/backfill/run"), { method: "POST" });
+
+  assert.equal(backfillResponse.status, 401);
+  assert.equal(runResponse.status, 401);
+});

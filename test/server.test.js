@@ -7,6 +7,7 @@ import path from "node:path";
 const dataDir = mkdtempSync(path.join(tmpdir(), "yt-comment-search-server-"));
 process.env.YT_COMMENT_SEARCH_DATA_DIR = dataDir;
 process.env.HOST = "127.0.0.1";
+process.env.LOCAL_AUTH_ENABLED = "true";
 process.env.PUBLIC_REGISTRATION_ENABLED = "false";
 process.env.YOUTUBE_DAILY_QUOTA_UNITS = "100";
 

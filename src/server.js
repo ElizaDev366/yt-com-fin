@@ -723,7 +723,7 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/backfill" && request.method === "GET") {
-    requireControlUser(request);
+    requireUser(request);
     sendJson(response, 200, {
       settings: getBackfillSettings(),
       quota: quotaEstimate(new Date(), activeQuotaRuns()),
@@ -733,14 +733,14 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/backfill" && request.method === "PATCH") {
-    requireControlUser(request);
+    requireUser(request);
     const body = await readJson(request);
     sendJson(response, 200, { settings: updateBackfillSettings(body) });
     return;
   }
 
   if (requestUrl.pathname === "/api/backfill/reset" && request.method === "POST") {
-    requireControlUser(request);
+    requireUser(request);
     const settings = updateBackfillSettings({
       lastStartedAt: "",
       lastCompletedAt: "",
@@ -757,7 +757,7 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/backfill/run" && request.method === "POST") {
-    requireControlUser(request);
+    requireUser(request);
     sendJson(response, 202, startBackfillJob({ reason: "manual" }));
     return;
   }

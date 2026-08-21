@@ -192,6 +192,7 @@ function renderAuth() {
   $("#auth-form").hidden = Boolean(currentUser) || !localAuthEnabled;
   $("#user-panel").hidden = !currentUser;
   $("#term-set-controls").hidden = !currentUser;
+  $("#backfill-section").hidden = !currentUser;
   $("#register-button").hidden = !localAuthEnabled || !registrationAllowed;
   $("#app-layout").hidden = hasUsers && !currentUser;
   const providerIds = new Set(ssoProviders.map((provider) => provider.id));
@@ -685,14 +686,15 @@ async function refreshAll() {
     setStatus("Sign in to access the archive.");
     return;
   }
-  await Promise.all([
+  const refreshTasks = [
     refreshStats(),
     refreshQuota(),
     refreshChannels(),
     refreshRuns(),
-    refreshBackfill(),
     refreshLogs(),
-  ]);
+  ];
+  if (currentUser) refreshTasks.push(refreshBackfill());
+  await Promise.all(refreshTasks);
   await refreshTerms();
   await refreshMatches();
 }
