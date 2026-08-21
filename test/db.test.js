@@ -13,6 +13,7 @@ const {
   createUser,
   deleteStaleCommentsForVideo,
   getDb,
+  listWatchChannels,
   listVideoCommentCandidatesForChannel,
   markVideoCommentUnavailable,
   saveWatchChannel,
@@ -119,6 +120,31 @@ test("watch channels cache canonical channel IDs and candidate videos sort unfin
   assert.equal(watchRow.channel_id, CHANNEL_ID);
   assert.equal(candidates[0].video.id, "video-4");
   assert.ok(candidates.some((item) => item.video.id === "video-3"));
+});
+
+test("watch channels expose readable sync inputs and merge resolved duplicates", () => {
+  const readableChannelId = "UCreadable_channel";
+  upsertChannel({
+    id: readableChannelId,
+    input: "https://www.youtube.com/channel/UCreadable_channel",
+    title: "Readable ASMR",
+    handle: "@readableasmr",
+    uploadsPlaylistId: "UUreadable_channel",
+  });
+
+  saveWatchChannel("https://www.youtube.com/channel/UCreadable_channel", "Readable ASMR", readableChannelId);
+  const saved = listWatchChannels().find((channel) => channel.channel_id === readableChannelId);
+
+  assert.equal(saved.channel_title, "Readable ASMR");
+  assert.equal(saved.channel_handle, "@readableasmr");
+  assert.equal(saved.sync_input, "https://www.youtube.com/@readableasmr");
+
+  saveWatchChannel("https://www.youtube.com/@readableasmr", "Readable ASMR", readableChannelId);
+  const rows = listWatchChannels().filter((channel) => channel.channel_id === readableChannelId);
+
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].input, "https://www.youtube.com/@readableasmr");
+  assert.equal(rows[0].sync_input, "https://www.youtube.com/@readableasmr");
 });
 
 test("unavailable comment scans persist a retry date", () => {

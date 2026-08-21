@@ -68,6 +68,16 @@ function lines(value) {
     .filter(Boolean);
 }
 
+function channelSyncInput(channel) {
+  return channel.sync_input || channel.input || "";
+}
+
+function channelDisplayLabel(channel) {
+  const syncInput = channelSyncInput(channel);
+  const name = channel.label || channel.channel_title || "";
+  return name && name !== syncInput ? `${name} · ${syncInput}` : syncInput;
+}
+
 function formatNumber(value) {
   return Number(value || 0).toLocaleString();
 }
@@ -522,9 +532,7 @@ async function refreshChannels() {
     const item = document.createElement("li");
     const label = document.createElement("span");
     label.className = "channel-label";
-    label.textContent = channel.label
-      ? `${channel.label} · ${channel.input}`
-      : channel.input;
+    label.textContent = channelDisplayLabel(channel);
     item.append(
       label,
       removeButton(`Remove ${channel.input}`, async () => {
@@ -540,7 +548,7 @@ async function refreshChannels() {
     list.appendChild(item);
   }
   const textarea = $("#channel-text");
-  const savedChannelText = channels.map((channel) => channel.input).join("\n");
+  const savedChannelText = channels.map(channelSyncInput).join("\n");
   if (!textarea.value.trim() || textarea.value.trim() === lastSavedChannelText.trim()) {
     textarea.value = savedChannelText;
   }

@@ -587,6 +587,12 @@ function normalizeBackfillSettings(patch = {}) {
   };
 }
 
+function handleUrl(handle) {
+  const cleanHandle = String(handle || "").trim();
+  if (!cleanHandle) return "";
+  return `https://www.youtube.com/${cleanHandle.startsWith("@") ? cleanHandle : `@${cleanHandle}`}`;
+}
+
 export function getBackfillSettings() {
   return normalizeBackfillSettings(readJsonSetting("backfill", DEFAULT_BACKFILL_SETTINGS));
 }
@@ -601,27 +607,84 @@ export function updateBackfillSettings(patch = {}) {
 export function saveWatchChannel(input, label = "", channelId = "") {
   const cleanInput = String(input || "").trim();
   if (!cleanInput) throw new Error("Channel input is required.");
+  const cleanLabel = String(label || "").trim();
+  const cleanChannelId = String(channelId || "").trim();
   const timestamp = nowIso();
-  db.prepare(`
-    INSERT INTO watch_channels (input, label, channel_id, enabled, created_at, updated_at)
-    VALUES (?, ?, NULLIF(?, ''), 1, ?, ?)
-    ON CONFLICT(input) DO UPDATE SET
-      label = COALESCE(NULLIF(excluded.label, ''), watch_channels.label),
-      channel_id = COALESCE(excluded.channel_id, watch_channels.channel_id),
-      enabled = 1,
-      updated_at = excluded.updated_at
-  `).run(cleanInput, String(label || "").trim(), String(channelId || "").trim(), timestamp, timestamp);
-  return db.prepare("SELECT * FROM watch_channels WHERE input = ?").get(cleanInput);
+  return withDbTransaction(() => {
+    const existingInputRow = db.prepare("SELECT input FROM watch_channels WHERE input = ?").get(cleanInput);
+    const existingChannelRow = cleanChannelId
+      ? db.prepare(`
+        SELECT input
+        FROM watch_channels
+        WHERE channel_id = ?
+        ORDER BY updated_at DESC, input
+        LIMIT 1
+      `).get(cleanChannelId)
+      : null;
+
+    if (existingChannelRow && existingChannelRow.input !== cleanInput && !existingInputRow) {
+      db.prepare(`
+        UPDATE watch_channels
+        SET input = ?,
+            label = COALESCE(NULLIF(?, ''), label),
+            channel_id = ?,
+            enabled = 1,
+            updated_at = ?
+        WHERE input = ?
+      `).run(cleanInput, cleanLabel, cleanChannelId, timestamp, existingChannelRow.input);
+    } else {
+      db.prepare(`
+        INSERT INTO watch_channels (input, label, channel_id, enabled, created_at, updated_at)
+        VALUES (?, ?, NULLIF(?, ''), 1, ?, ?)
+        ON CONFLICT(input) DO UPDATE SET
+          label = COALESCE(NULLIF(excluded.label, ''), watch_channels.label),
+          channel_id = COALESCE(excluded.channel_id, watch_channels.channel_id),
+          enabled = 1,
+          updated_at = excluded.updated_at
+      `).run(cleanInput, cleanLabel, cleanChannelId, timestamp, timestamp);
+    }
+
+    if (cleanChannelId) {
+      db.prepare("DELETE FROM watch_channels WHERE channel_id = ? AND input <> ?").run(cleanChannelId, cleanInput);
+    }
+
+    return getWatchChannelByInput(cleanInput);
+  });
+}
+
+function watchChannelFromRow(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    label: row.label || "",
+    channel_id: row.channel_id || "",
+    channel_title: row.channel_title || "",
+    channel_handle: row.channel_handle || "",
+    sync_input: handleUrl(row.channel_handle) || row.input || "",
+  };
+}
+
+function getWatchChannelByInput(input) {
+  return watchChannelFromRow(db.prepare(`
+    SELECT wc.*, ch.title AS channel_title, ch.handle AS channel_handle
+    FROM watch_channels wc
+    LEFT JOIN channels ch ON ch.id = wc.channel_id
+    WHERE wc.input = ?
+    LIMIT 1
+  `).get(input));
 }
 
 export function listWatchChannels({ enabledOnly = false } = {}) {
   return db
     .prepare(`
-      SELECT * FROM watch_channels
-      ${enabledOnly ? "WHERE enabled = 1" : ""}
-      ORDER BY updated_at DESC, input
+      SELECT wc.*, ch.title AS channel_title, ch.handle AS channel_handle
+      FROM watch_channels wc
+      LEFT JOIN channels ch ON ch.id = wc.channel_id
+      ${enabledOnly ? "WHERE wc.enabled = 1" : ""}
+      ORDER BY wc.updated_at DESC, wc.input
     `)
-    .all();
+    .all()
+    .map(watchChannelFromRow);
 }
 
 function channelFromRow(row) {
