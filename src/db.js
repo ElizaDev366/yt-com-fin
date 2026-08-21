@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 
-import { DATA_DIR, DB_PATH, YOUTUBE_DAILY_QUOTA_UNITS } from "./config.js";
-import { compileMatchers, findTermMatches, ftsQuery, parseSearchTokens } from "./query.js";
+import { DATA_DIR, DB_PATH, REGEX_SEARCH_TIMEOUT_MS, YOUTUBE_DAILY_QUOTA_UNITS } from "./config.js";
+import { assertSafeRegexPattern, compileMatchers, findTermMatches, ftsQuery, parseSearchTokens } from "./query.js";
 import { commentUrl, ensureDir, makeExcerpt, nowIso, stableId } from "./utils.js";
 
 ensureDir(DATA_DIR);
@@ -10,6 +11,8 @@ ensureDir(DATA_DIR);
 const db = new DatabaseSync(DB_PATH);
 db.exec("PRAGMA busy_timeout=5000");
 db.exec("PRAGMA foreign_keys=ON");
+db.exec("PRAGMA journal_mode=WAL");
+db.exec("PRAGMA synchronous=NORMAL");
 
 const YOUTUBE_QUOTA_TIME_ZONE = "America/Los_Angeles";
 const COMMENT_FTS_ROWID_SCHEMA_VERSION = "2";
@@ -61,6 +64,8 @@ export function initDb() {
       published_at TEXT,
       view_count INTEGER,
       last_comment_scan_at TEXT,
+      comment_scan_status TEXT,
+      comment_retry_after TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -172,6 +177,7 @@ export function initDb() {
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
       match_mode TEXT NOT NULL DEFAULT 'any',
+      regex_mode INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       UNIQUE(user_id, name)
@@ -198,6 +204,7 @@ export function initDb() {
   migrateWatchChannels();
   migrateChannels();
   migrateVideos();
+  migrateTermSets();
   migrateCommentFtsRowIds();
 }
 
@@ -284,6 +291,18 @@ function migrateVideos() {
   }
   if (!columnExists("videos", "comment_sync_cursor")) {
     db.exec("ALTER TABLE videos ADD COLUMN comment_sync_cursor TEXT");
+  }
+  if (!columnExists("videos", "comment_scan_status")) {
+    db.exec("ALTER TABLE videos ADD COLUMN comment_scan_status TEXT");
+  }
+  if (!columnExists("videos", "comment_retry_after")) {
+    db.exec("ALTER TABLE videos ADD COLUMN comment_retry_after TEXT");
+  }
+}
+
+function migrateTermSets() {
+  if (!columnExists("term_sets", "regex_mode")) {
+    db.exec("ALTER TABLE term_sets ADD COLUMN regex_mode INTEGER NOT NULL DEFAULT 0");
   }
 }
 
@@ -411,6 +430,7 @@ function seedDefaultTermSet(userId) {
   createTermSet(userId, {
     name: "Default matches",
     matchMode: "any",
+    regexMode: false,
     terms: existingTerms,
   });
 }
@@ -708,7 +728,7 @@ export function authenticateUser(username, password) {
   return publicUser(row);
 }
 
-export function findOrCreateOAuthUser(profile, { linkUserId = "" } = {}) {
+export function findOrCreateOAuthUser(profile, { linkUserId = "", allowCreate = true } = {}) {
   const provider = String(profile.provider || "").trim();
   const providerUserId = String(profile.providerUserId || "").trim();
   if (!provider || !providerUserId) throw new Error("SSO profile is missing provider identity.");
@@ -737,6 +757,9 @@ export function findOrCreateOAuthUser(profile, { linkUserId = "" } = {}) {
     ? db.prepare("SELECT * FROM users WHERE id = ?").get(linkUserId)
     : null;
   if (linkUserId && !linkedUser) throw new Error("Signed-in user no longer exists.");
+  if (!linkedUser && !allowCreate) {
+    throw Object.assign(new Error("New account registration is disabled."), { statusCode: 403 });
+  }
 
   const userId = linkedUser?.id || crypto.randomUUID();
   const username = linkedUser?.username || uniqueOauthUsername(profile);
@@ -815,22 +838,26 @@ function termSetFromRow(row) {
     user_id: row.user_id,
     name: row.name,
     match_mode: row.match_mode,
+    regex_mode: Boolean(row.regex_mode),
     created_at: row.created_at,
     updated_at: row.updated_at,
     terms: listTermSetTerms(row.id),
   };
 }
 
-export function createTermSet(userId, { name, matchMode = "any", terms = [] } = {}) {
+export function createTermSet(userId, { name, matchMode = "any", regexMode = false, terms = [] } = {}) {
   const timestamp = nowIso();
   const id = crypto.randomUUID();
   const cleanName = normalizeSetName(name);
   const cleanMode = normalizeMatchMode(matchMode);
+  const cleanTerms = uniqueTerms(terms);
+  if (cleanTerms.length > 100) throw new Error("Match sets are limited to 100 terms.");
+  if (regexMode) compileMatchers(cleanTerms, { regexMode: true });
   try {
     db.prepare(`
-      INSERT INTO term_sets (id, user_id, name, match_mode, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(id, userId, cleanName, cleanMode, timestamp, timestamp);
+      INSERT INTO term_sets (id, user_id, name, match_mode, regex_mode, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, userId, cleanName, cleanMode, regexMode ? 1 : 0, timestamp, timestamp);
   } catch (error) {
     if (String(error.message || "").includes("UNIQUE")) {
       throw new Error("You already have a match set with that name.");
@@ -838,7 +865,7 @@ export function createTermSet(userId, { name, matchMode = "any", terms = [] } = 
     throw error;
   }
 
-  for (const term of uniqueTerms(terms)) saveTermSetTerm(userId, id, term);
+  for (const term of cleanTerms) saveTermSetTerm(userId, id, term);
   return getTermSet(userId, id);
 }
 
@@ -852,7 +879,7 @@ export function ensureDefaultTermSet(userId) {
     .prepare("SELECT * FROM term_sets WHERE user_id = ? ORDER BY updated_at DESC, name LIMIT 1")
     .get(userId);
   if (existing) return termSetFromRow(existing);
-  return createTermSet(userId, { name: "Default matches", matchMode: "any", terms: [] });
+  return createTermSet(userId, { name: "Default matches", matchMode: "any", regexMode: false, terms: [] });
 }
 
 export function listTermSets(userId) {
@@ -863,19 +890,23 @@ export function listTermSets(userId) {
   return rows.map(termSetFromRow);
 }
 
-export function updateTermSet(userId, setId, { name, matchMode, terms } = {}) {
+export function updateTermSet(userId, setId, { name, matchMode, regexMode, terms } = {}) {
   const existing = getTermSet(userId, setId);
   if (!existing) throw new Error("Match set not found.");
   const timestamp = nowIso();
   const nextName = name === undefined ? existing.name : normalizeSetName(name);
   const nextMode = matchMode === undefined ? existing.match_mode : normalizeMatchMode(matchMode);
+  const nextRegexMode = regexMode === undefined ? existing.regex_mode : Boolean(regexMode);
+  const nextTerms = terms === undefined ? existing.terms.map((term) => term.term) : uniqueTerms(terms);
+  if (nextTerms.length > 100) throw new Error("Match sets are limited to 100 terms.");
+  if (nextRegexMode) compileMatchers(nextTerms, { regexMode: true });
 
   try {
     db.prepare(`
       UPDATE term_sets
-      SET name = ?, match_mode = ?, updated_at = ?
+      SET name = ?, match_mode = ?, regex_mode = ?, updated_at = ?
       WHERE id = ? AND user_id = ?
-    `).run(nextName, nextMode, timestamp, setId, userId);
+    `).run(nextName, nextMode, nextRegexMode ? 1 : 0, timestamp, setId, userId);
   } catch (error) {
     if (String(error.message || "").includes("UNIQUE")) {
       throw new Error("You already have a match set with that name.");
@@ -885,7 +916,7 @@ export function updateTermSet(userId, setId, { name, matchMode, terms } = {}) {
 
   if (terms !== undefined) {
     db.prepare("DELETE FROM term_set_terms WHERE term_set_id = ?").run(setId);
-    for (const term of uniqueTerms(terms)) saveTermSetTerm(userId, setId, term);
+    for (const term of nextTerms) saveTermSetTerm(userId, setId, term);
   }
 
   return getTermSet(userId, setId);
@@ -912,6 +943,9 @@ export function saveTermSetTerm(userId, setId, term) {
   if (!set) throw new Error("Match set not found.");
   const cleanTerm = String(term || "").trim();
   if (!cleanTerm) throw new Error("Term is required.");
+  if (set.regex_mode) assertSafeRegexPattern(cleanTerm);
+  const existingTerm = db.prepare("SELECT 1 FROM term_set_terms WHERE term_set_id = ? AND term = ?").get(setId, cleanTerm);
+  if (!existingTerm && set.terms.length >= 100) throw new Error("Match sets are limited to 100 terms.");
   const timestamp = nowIso();
   db.prepare(`
     INSERT INTO term_set_terms (term_set_id, term, enabled, created_at, updated_at)
@@ -1053,6 +1087,8 @@ export function listVideoCommentCandidatesForChannel(channelId, { limit = Infini
       v.published_at,
       v.last_comment_scan_at,
       v.comment_sync_cursor,
+      v.comment_scan_status,
+      v.comment_retry_after,
       count(c.id) AS comment_count
     FROM videos v
     LEFT JOIN comments c ON c.video_id = v.id
@@ -1082,6 +1118,8 @@ export function listVideoCommentCandidatesForChannel(channelId, { limit = Infini
     state: {
       last_comment_scan_at: row.last_comment_scan_at || "",
       comment_sync_cursor: row.comment_sync_cursor || "",
+      comment_scan_status: row.comment_scan_status || "",
+      comment_retry_after: row.comment_retry_after || "",
       comment_count: row.comment_count || 0,
     },
   }));
@@ -1095,6 +1133,8 @@ export function getVideoCommentState(videoId) {
       v.id,
       v.last_comment_scan_at,
       v.comment_sync_cursor,
+      v.comment_scan_status,
+      v.comment_retry_after,
       count(c.id) AS comment_count
     FROM videos v
     LEFT JOIN comments c ON c.video_id = v.id
@@ -1108,9 +1148,37 @@ export function markVideoCommentScan(videoId, timestamp = nowIso()) {
   if (!cleanVideoId) return 0;
   const result = db.prepare(`
     UPDATE videos
-    SET last_comment_scan_at = ?, comment_sync_cursor = NULL, updated_at = ?
+    SET
+      last_comment_scan_at = ?,
+      comment_sync_cursor = NULL,
+      comment_scan_status = 'complete',
+      comment_retry_after = NULL,
+      updated_at = ?
     WHERE id = ?
   `).run(timestamp, nowIso(), cleanVideoId);
+  return result.changes || 0;
+}
+
+export function markVideoCommentUnavailable(
+  videoId,
+  reason = "unavailable",
+  { timestamp = nowIso(), retryDelayMs = 7 * 24 * 60 * 60 * 1000 } = {},
+) {
+  const cleanVideoId = String(videoId || "").trim();
+  if (!cleanVideoId) return 0;
+  const parsedTimestamp = Date.parse(timestamp);
+  const retryStart = Number.isFinite(parsedTimestamp) ? parsedTimestamp : Date.now();
+  const retryAfter = new Date(retryStart + Math.max(0, Number(retryDelayMs) || 0)).toISOString();
+  const result = db.prepare(`
+    UPDATE videos
+    SET
+      last_comment_scan_at = ?,
+      comment_sync_cursor = NULL,
+      comment_scan_status = ?,
+      comment_retry_after = ?,
+      updated_at = ?
+    WHERE id = ?
+  `).run(timestamp, `unavailable:${String(reason || "unavailable")}`, retryAfter, nowIso(), cleanVideoId);
   return result.changes || 0;
 }
 
@@ -1120,9 +1188,13 @@ export function updateVideoCommentCursor(videoId, cursor) {
   const cleanCursor = cursor ? JSON.stringify(cursor) : null;
   const result = db.prepare(`
     UPDATE videos
-    SET comment_sync_cursor = ?, updated_at = ?
+    SET
+      comment_sync_cursor = ?,
+      comment_scan_status = CASE WHEN ? IS NULL THEN comment_scan_status ELSE 'partial' END,
+      comment_retry_after = NULL,
+      updated_at = ?
     WHERE id = ?
-  `).run(cleanCursor, nowIso(), cleanVideoId);
+  `).run(cleanCursor, cleanCursor, nowIso(), cleanVideoId);
   return result.changes || 0;
 }
 
@@ -1410,29 +1482,49 @@ function escapeLike(value) {
   return String(value).replace(/[\\%_]/g, (character) => `\\${character}`);
 }
 
-function videoTitleResults(query, { regexMode = false, limit = 100, sort = "relevance" } = {}) {
+function runRegexSearchWorker(payload) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./regex-search-worker.js", import.meta.url), {
+      workerData: {
+        ...payload,
+        dbPath: DB_PATH,
+      },
+    });
+    let settled = false;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      callback(value);
+    };
+    const timer = setTimeout(() => {
+      const error = Object.assign(
+        new Error(`Regex search exceeded the ${REGEX_SEARCH_TIMEOUT_MS}ms execution limit.`),
+        { statusCode: 408 },
+      );
+      worker.terminate().catch(() => {});
+      finish(reject, error);
+    }, REGEX_SEARCH_TIMEOUT_MS);
+
+    worker.once("message", (message) => {
+      if (message?.ok) {
+        finish(resolve, message.result);
+        return;
+      }
+      finish(reject, Object.assign(new Error(message?.error?.message || "Regex search failed."), { statusCode: 422 }));
+    });
+    worker.once("error", (error) => finish(reject, error));
+    worker.once("exit", (code) => {
+      if (code !== 0) finish(reject, new Error(`Regex search worker exited with code ${code}.`));
+    });
+  });
+}
+
+function videoTitleResults(query, { limit = 100, sort = "relevance" } = {}) {
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];
   const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
   const orderBy = videoTitleOrder(sort);
-
-  if (regexMode) {
-    const pattern = new RegExp(cleanQuery, "iu");
-    const rows = db.prepare(`
-      SELECT
-        'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
-        v.channel_id, '' AS author, v.title AS text, 0 AS like_count,
-        v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
-      FROM videos v
-      JOIN channels ch ON ch.id = v.channel_id
-      ORDER BY ${orderBy}
-      LIMIT 50000
-    `).all();
-    return rows
-      .filter((row) => pattern.test(row.video_title || ""))
-      .slice(0, cappedLimit)
-      .map((row) => rowToResult(row, [cleanQuery]));
-  }
 
   const tokens = parseSearchTokens(cleanQuery);
   if (!tokens.length) return [];
@@ -1455,30 +1547,12 @@ function videoTitleResults(query, { regexMode = false, limit = 100, sort = "rele
 export function searchComments(query, { regexMode = false, limit = 100, sort = "relevance" } = {}) {
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];
+  if (regexMode) {
+    throw new Error("Regex searches must use searchCommentsAsync().");
+  }
   const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
   const cleanSort = normalizeSearchSort(sort);
-  const titleResults = videoTitleResults(cleanQuery, { regexMode, limit: cappedLimit, sort: cleanSort });
-
-  if (regexMode) {
-    if (cleanQuery.length > 200) throw new Error("Regex patterns are limited to 200 characters.");
-    const pattern = new RegExp(cleanQuery, "iu");
-    const regexSort = cleanSort === "relevance" ? "date_desc" : cleanSort;
-    const rows = db.prepare(`
-      SELECT
-        c.id, c.video_id, c.channel_id, c.author, c.text, c.like_count,
-        v.view_count, c.published_at, v.title AS video_title, ch.title AS channel_title
-      FROM comments c
-      JOIN videos v ON v.id = c.video_id
-      JOIN channels ch ON ch.id = c.channel_id
-      ORDER BY ${commentSearchOrder(regexSort)}
-      LIMIT 50000
-    `).all();
-    const commentResults = rows
-      .filter((row) => pattern.test(row.text || ""))
-      .slice(0, cappedLimit)
-      .map((row) => rowToResult(row, [cleanQuery]));
-    return sortSearchResults([...titleResults, ...commentResults], regexSort).slice(0, cappedLimit);
-  }
+  const titleResults = videoTitleResults(cleanQuery, { limit: cappedLimit, sort: cleanSort });
 
   const tokens = parseSearchTokens(cleanQuery);
   const rows = db.prepare(`
@@ -1497,13 +1571,40 @@ export function searchComments(query, { regexMode = false, limit = 100, sort = "
     .slice(0, cappedLimit);
 }
 
-export function searchMatchSet({ terms = [], matchMode = "any", limit = 100 } = {}) {
+export async function searchCommentsAsync(query, { regexMode = false, limit = 100, sort = "relevance" } = {}) {
+  if (!regexMode) return searchComments(query, { regexMode: false, limit, sort });
+  const cleanQuery = String(query || "").trim();
+  if (!cleanQuery) return [];
+  assertSafeRegexPattern(cleanQuery);
+  const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
+  const workerResult = await runRegexSearchWorker({
+    action: "search",
+    query: cleanQuery,
+    limit: cappedLimit,
+    sort: normalizeSearchSort(sort),
+  });
+  const results = [
+    ...workerResult.titleRows.map((row) => rowToResult(row, [cleanQuery])),
+    ...workerResult.commentRows.map((row) => rowToResult(row, [cleanQuery])),
+  ];
+  return sortSearchResults(results, workerResult.sort).slice(0, cappedLimit);
+}
+
+export function searchMatchSet({ terms = [], matchMode = "any", regexMode = false, limit = 100 } = {}) {
   const cleanTerms = uniqueTerms(terms);
   if (!cleanTerms.length) return [];
+  if (cleanTerms.length > 100) throw new Error("Match sets are limited to 100 terms.");
+  if (regexMode) {
+    throw new Error("Regex match sets must use searchMatchSetAsync().");
+  }
   const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 1000));
   const normalizedMatchMode = normalizeMatchMode(matchMode);
   const matchers = compileMatchers(cleanTerms);
-  const rows = db.prepare(`
+  const joiner = normalizedMatchMode === "all" ? " AND " : " OR ";
+  const params = cleanTerms.map((term) => `%${escapeLike(term).toLowerCase()}%`);
+  const commentConditions = cleanTerms.map(() => "LOWER(c.text) LIKE ? ESCAPE '\\'").join(joiner);
+  const titleConditions = cleanTerms.map(() => "LOWER(v.title) LIKE ? ESCAPE '\\'").join(joiner);
+  const commentRows = db.prepare(`
     SELECT
       'comment' AS match_scope, c.id AS comment_id, c.video_id, c.channel_id,
       c.author, c.text, c.like_count, c.published_at,
@@ -1511,18 +1612,23 @@ export function searchMatchSet({ terms = [], matchMode = "any", limit = 100 } = 
     FROM comments c
     JOIN videos v ON v.id = c.video_id
     JOIN channels ch ON ch.id = c.channel_id
-    UNION ALL
+    WHERE ${commentConditions}
+    ORDER BY COALESCE(c.published_at, c.fetched_at) DESC, c.id ASC
+    LIMIT ?
+  `).all(...params, cappedLimit);
+  const titleRows = db.prepare(`
     SELECT
       'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
       v.channel_id, '' AS author, v.title AS text, 0 AS like_count,
       v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
     FROM videos v
     JOIN channels ch ON ch.id = v.channel_id
-    ORDER BY published_at DESC
-    LIMIT 50000
-  `).all();
+    WHERE ${titleConditions}
+    ORDER BY COALESCE(v.published_at, v.updated_at) DESC, v.id ASC
+    LIMIT ?
+  `).all(...params, cappedLimit);
 
-  return rows
+  const results = [...commentRows, ...titleRows]
     .map((row) => ({ row, matchedTerms: findTermMatches(row.text || "", matchers) }))
     .filter(({ matchedTerms }) => (
       normalizedMatchMode === "all"
@@ -1534,14 +1640,40 @@ export function searchMatchSet({ terms = [], matchMode = "any", limit = 100 } = 
       ...row,
       term: matchedTerms[0],
     }, cleanTerms));
+  return sortSearchResults(results, "date_desc").slice(0, cappedLimit);
 }
 
-export function listMatches({ runId = "", term = "", limit = 100, uniqueComments = false } = {}) {
+export async function searchMatchSetAsync(options = {}) {
+  const cleanTerms = uniqueTerms(options.terms || []);
+  if (!options.regexMode) return searchMatchSet({ ...options, terms: cleanTerms, regexMode: false });
+  if (!cleanTerms.length) return [];
+  if (cleanTerms.length > 100) throw new Error("Match sets are limited to 100 terms.");
+  for (const term of cleanTerms) assertSafeRegexPattern(term);
+  const cappedLimit = Math.max(1, Math.min(Number(options.limit) || 100, 1000));
+  const workerResult = await runRegexSearchWorker({
+    action: "match-set",
+    terms: cleanTerms,
+    matchMode: normalizeMatchMode(options.matchMode),
+    limit: cappedLimit,
+  });
+  const results = [
+    ...workerResult.titleRows.map((row) => rowToResult(row, cleanTerms)),
+    ...workerResult.commentRows.map((row) => rowToResult(row, cleanTerms)),
+  ];
+  return sortSearchResults(results, workerResult.sort).slice(0, cappedLimit);
+}
+
+export function listMatches({ runId = "", term = "", limit = 100, uniqueComments = false, userId = "" } = {}) {
   const rawLimit = Number(limit);
   const hasLimit = rawLimit !== 0;
   const cappedLimit = Math.max(1, Math.min(rawLimit || 100, 500));
   const conditions = [];
   const params = [];
+
+  if (userId) {
+    conditions.push("(sr.user_id = ? OR sr.user_id IS NULL)");
+    params.push(userId);
+  }
 
   if (runId) {
     conditions.push("m.run_id = ?");
@@ -1563,6 +1695,7 @@ export function listMatches({ runId = "", term = "", limit = 100, uniqueComments
       c.video_id, c.channel_id, c.author, c.like_count, c.published_at,
       v.view_count, v.title AS video_title, ch.title AS channel_title
     FROM matches m
+    JOIN search_runs sr ON sr.id = m.run_id
     JOIN comments c ON c.id = m.comment_id
     JOIN videos v ON v.id = c.video_id
     JOIN channels ch ON ch.id = c.channel_id
@@ -1577,6 +1710,7 @@ export function listMatches({ runId = "", term = "", limit = 100, uniqueComments
       v.id AS video_id, v.channel_id, '' AS author, 0 AS like_count,
       v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
     FROM video_matches vm
+    JOIN search_runs sr ON sr.id = vm.run_id
     JOIN videos v ON v.id = vm.video_id
     JOIN channels ch ON ch.id = v.channel_id
     ${whereClause.replaceAll("m.", "vm.")}
@@ -1601,10 +1735,12 @@ export function listMatches({ runId = "", term = "", limit = 100, uniqueComments
   });
 }
 
-export function listRuns(limit = 20) {
+export function listRuns(limit = 20, { userId = "" } = {}) {
+  const whereClause = userId ? "WHERE user_id = ? OR user_id IS NULL" : "";
+  const params = userId ? [userId] : [];
   return db
-    .prepare("SELECT * FROM search_runs ORDER BY started_at DESC LIMIT ?")
-    .all(Math.max(1, Math.min(Number(limit) || 20, 100)))
+    .prepare(`SELECT * FROM search_runs ${whereClause} ORDER BY started_at DESC LIMIT ?`)
+    .all(...params, Math.max(1, Math.min(Number(limit) || 20, 100)))
     .map((run) => ({
       ...run,
       regex_mode: Boolean(run.regex_mode),

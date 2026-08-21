@@ -4,7 +4,15 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { APP_BASE_URL, HOST, PORT, ROOT_DIR, SESSION_COOKIE_SECURE, YOUTUBE_API_KEY } from "./config.js";
+import {
+  APP_BASE_URL,
+  HOST,
+  PORT,
+  PUBLIC_REGISTRATION_ENABLED,
+  ROOT_DIR,
+  SESSION_COOKIE_SECURE,
+  YOUTUBE_API_KEY,
+} from "./config.js";
 import {
   authenticateUser,
   createSession,
@@ -30,8 +38,8 @@ import {
   saveWatchChannel,
   saveTermSetTerm,
   saveWatchTerm,
-  searchComments,
-  searchMatchSet,
+  searchCommentsAsync,
+  searchMatchSetAsync,
   stats,
   updateTermSet,
   updateBackfillSettings,
@@ -46,6 +54,7 @@ const PUBLIC_DIR = path.join(ROOT_DIR, "public");
 const jobs = new Map();
 const oauthStates = new Map();
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 let schedulerTimer = null;
 let activeBackfillJobId = "";
 
@@ -80,20 +89,39 @@ function redirect(response, location, statusCode = 302, headers = {}) {
   response.end();
 }
 
-async function readJson(request) {
+async function readRequestBody(request) {
   const chunks = [];
-  for await (const chunk of request) chunks.push(chunk);
-  if (!chunks.length) return {};
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_REQUEST_BODY_BYTES) {
+      request.resume();
+      throw Object.assign(new Error("Request body is too large."), { statusCode: 413 });
+    }
+    chunks.push(chunk);
+  }
+  return chunks.length ? Buffer.concat(chunks).toString("utf8") : "";
+}
+
+async function readJson(request) {
+  const text = await readRequestBody(request);
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw Object.assign(new Error("Request body must contain valid JSON."), { statusCode: 400 });
+  }
 }
 
 async function readForm(request) {
-  const chunks = [];
-  for await (const chunk of request) chunks.push(chunk);
-  if (!chunks.length) return {};
-  const text = Buffer.concat(chunks).toString("utf8");
+  const text = await readRequestBody(request);
+  if (!text) return {};
   if ((request.headers["content-type"] || "").includes("application/json")) {
-    return JSON.parse(text);
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw Object.assign(new Error("Request body must contain valid JSON."), { statusCode: 400 });
+    }
   }
   return Object.fromEntries(new URLSearchParams(text));
 }
@@ -138,6 +166,10 @@ function requireUser(request) {
 function requireControlUser(request) {
   if (userCount() === 0) return currentUser(request);
   return requireUser(request);
+}
+
+function registrationAllowed() {
+  return userCount() === 0 || PUBLIC_REGISTRATION_ENABLED;
 }
 
 function pathPart(pathname, prefix) {
@@ -219,7 +251,10 @@ async function finishOAuth(request, response, requestUrl, providerId) {
     nonce: stateRecord.nonce,
     profile: parseOAuthProfile(payload),
   });
-  const nextUser = findOrCreateOAuthUser(profile, { linkUserId: stateRecord.linkUserId });
+  const nextUser = findOrCreateOAuthUser(profile, {
+    linkUserId: stateRecord.linkUserId,
+    allowCreate: registrationAllowed(),
+  });
   const session = createSession(nextUser.id);
   redirect(response, "/", 303, {
     "set-cookie": sessionCookie(session.token, session.expiresAt),
@@ -320,15 +355,15 @@ function startScanJob(body, user = null) {
   const inputs = scanInputs(body);
   const termSet = user && body.termSetId ? getTermSet(user.id, body.termSetId) : null;
   const terms = inputs.terms.length ? inputs.terms : termSet?.terms?.map((term) => term.term) || [];
+  const regexMode = body.regexMode === undefined ? Boolean(termSet?.regex_mode) : Boolean(body.regexMode);
   log("scan.job.queued", {
     jobId: id,
     channelCount: inputs.channelInputs.length,
     channelSample: inputs.channelInputs.slice(0, 10),
     termCount: terms.length,
-    termSample: terms.slice(0, 10),
     maxVideosPerChannel: numberOption(body.maxVideosPerChannel, 25),
     maxCommentsPerVideo: numberOption(body.maxCommentsPerVideo, 100),
-    regexMode: Boolean(body.regexMode),
+    regexMode,
     matchMode: body.matchMode || termSet?.match_mode || "any",
     userId: user?.id || null,
     termSetId: termSet?.id || null,
@@ -342,6 +377,7 @@ function startScanJob(body, user = null) {
     progress: {},
     result: null,
     error: "",
+    user_id: user?.id || null,
   };
   jobs.set(id, job);
 
@@ -350,7 +386,7 @@ function startScanJob(body, user = null) {
     terms,
     maxVideosPerChannel: numberOption(body.maxVideosPerChannel, 25),
     maxCommentsPerVideo: numberOption(body.maxCommentsPerVideo, 100),
-    regexMode: Boolean(body.regexMode),
+    regexMode,
     matchMode: body.matchMode || termSet?.match_mode || "any",
     userId: user?.id || null,
     termSetId: termSet?.id || null,
@@ -603,6 +639,7 @@ async function route(request, response) {
     sendJson(response, 200, {
       user,
       hasUsers: userCount() > 0,
+      registrationAllowed: registrationAllowed(),
       ssoProviders: enabledOAuthProviders(),
       termSets: user ? listTermSets(user.id) : [],
     });
@@ -615,7 +652,13 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/auth/register" && request.method === "POST") {
+    if (!registrationAllowed()) {
+      throw Object.assign(new Error("New account registration is disabled."), { statusCode: 403 });
+    }
     const body = await readJson(request);
+    if (!registrationAllowed()) {
+      throw Object.assign(new Error("New account registration is disabled."), { statusCode: 403 });
+    }
     const nextUser = createUser(body.username, body.password);
     const session = createSession(nextUser.id);
     sendJson(response, 201, {
@@ -666,6 +709,7 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/backfill" && request.method === "GET") {
+    requireControlUser(request);
     sendJson(response, 200, {
       settings: getBackfillSettings(),
       quota: quotaEstimate(new Date(), activeQuotaRuns()),
@@ -688,9 +732,9 @@ async function route(request, response) {
       lastCompletedAt: "",
       lastRunId: "",
       lastStatus: "",
-      lastMessage: "Local backfill quota state reset. You can run backfill again.",
+      lastMessage: "Backfill scheduler state reset. Recorded quota usage is unchanged.",
     });
-    log("backfill.quota-reset", {
+    log("backfill.state-reset", {
       maxQuotaUnits: settings.maxQuotaUnits,
       nextChannelIndex: settings.nextChannelIndex,
     });
@@ -716,6 +760,7 @@ async function route(request, response) {
     const termSet = createTermSet(requiredUser.id, {
       name: body.name,
       matchMode: body.matchMode,
+      regexMode: body.regexMode,
       terms: unique([...parseLines(body.termText), ...asArray(body.terms)]),
     });
     sendJson(response, 201, { termSet, termSets: listTermSets(requiredUser.id) });
@@ -732,9 +777,10 @@ async function route(request, response) {
     }
     sendJson(response, 200, {
       termSet,
-      results: searchMatchSet({
+      results: await searchMatchSetAsync({
         terms: termSet.terms.map((term) => term.term),
         matchMode: termSet.match_mode,
+        regexMode: termSet.regex_mode,
         limit: Number(requestUrl.searchParams.get("limit") || 500),
       }),
     });
@@ -755,6 +801,7 @@ async function route(request, response) {
       const termSet = updateTermSet(requiredUser.id, setId, {
         name: body.name,
         matchMode: body.matchMode,
+        regexMode: body.regexMode,
         terms: body.terms === undefined && body.termText === undefined
           ? undefined
           : unique([...parseLines(body.termText), ...asArray(body.terms)]),
@@ -792,16 +839,19 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/stats" && request.method === "GET") {
+    requireControlUser(request);
     sendJson(response, 200, stats());
     return;
   }
 
   if (requestUrl.pathname === "/api/quota" && request.method === "GET") {
+    requireControlUser(request);
     sendJson(response, 200, quotaEstimate(new Date(), activeQuotaRuns()));
     return;
   }
 
   if (requestUrl.pathname === "/api/logs" && request.method === "GET") {
+    requireControlUser(request);
     sendJson(response, 200, {
       path: LOG_PATH,
       logs: readRecentLogs(Number(requestUrl.searchParams.get("limit") || 250)),
@@ -810,11 +860,13 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/channels" && request.method === "GET") {
+    requireControlUser(request);
     sendJson(response, 200, { channels: listWatchChannels() });
     return;
   }
 
   if (requestUrl.pathname === "/api/channels" && request.method === "POST") {
+    requireControlUser(request);
     const body = await readJson(request);
     const inputs = unique([...parseLines(body.input), ...parseLines(body.channelText), ...asArray(body.inputs)]);
     const channels = inputs.map((input) => saveWatchChannel(input, body.label || ""));
@@ -827,6 +879,7 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/channels" && request.method === "DELETE") {
+    requireControlUser(request);
     const input = requestUrl.searchParams.get("input") || "";
     deleteWatchChannel(input);
     log("channels.deleted", { input });
@@ -835,6 +888,7 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/terms" && request.method === "GET") {
+    requireControlUser(request);
     if (user) {
       const setId = requestUrl.searchParams.get("set_id") || ensureDefaultTermSet(user.id).id;
       const termSet = getTermSet(user.id, setId) || ensureDefaultTermSet(user.id);
@@ -846,6 +900,7 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/terms" && request.method === "POST") {
+    requireControlUser(request);
     const body = await readJson(request);
     const terms = unique([...parseLines(body.term), ...parseLines(body.termText), ...asArray(body.terms)]);
     if (user) {
@@ -858,6 +913,7 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/terms" && request.method === "DELETE") {
+    requireControlUser(request);
     if (user) {
       const setId = requestUrl.searchParams.get("set_id") || ensureDefaultTermSet(user.id).id;
       deleteTermSetTerm(user.id, setId, requestUrl.searchParams.get("term") || "");
@@ -870,15 +926,17 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/scan" && request.method === "POST") {
+    requireControlUser(request);
     const body = await readJson(request);
     sendJson(response, 202, startScanJob(body, user));
     return;
   }
 
   if (requestUrl.pathname.startsWith("/api/jobs/") && request.method === "GET") {
+    const requiredUser = requireControlUser(request);
     const id = requestUrl.pathname.split("/").pop();
     const job = jobs.get(id);
-    if (!job) {
+    if (!job || (job.user_id && job.user_id !== requiredUser?.id)) {
       sendError(response, 404, new Error("Job not found."));
       return;
     }
@@ -887,25 +945,31 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/runs" && request.method === "GET") {
-    sendJson(response, 200, { runs: listRuns(Number(requestUrl.searchParams.get("limit") || 20)) });
+    const requiredUser = requireControlUser(request);
+    sendJson(response, 200, {
+      runs: listRuns(Number(requestUrl.searchParams.get("limit") || 20), { userId: requiredUser?.id || "" }),
+    });
     return;
   }
 
   if (requestUrl.pathname === "/api/matches" && request.method === "GET") {
+    const requiredUser = requireControlUser(request);
     sendJson(response, 200, {
       matches: listMatches({
         runId: requestUrl.searchParams.get("run_id") || "",
         term: requestUrl.searchParams.get("term") || "",
         limit: Number(requestUrl.searchParams.get("limit") || 100),
         uniqueComments: requestUrl.searchParams.get("unique") === "true",
+        userId: requiredUser?.id || "",
       }),
     });
     return;
   }
 
   if (requestUrl.pathname === "/api/search" && request.method === "GET") {
+    requireControlUser(request);
     sendJson(response, 200, {
-      results: searchComments(requestUrl.searchParams.get("q") || "", {
+      results: await searchCommentsAsync(requestUrl.searchParams.get("q") || "", {
         regexMode: requestUrl.searchParams.get("regex_mode") === "true",
         limit: Number(requestUrl.searchParams.get("limit") || 100),
         sort: requestUrl.searchParams.get("sort") || "relevance",
@@ -934,7 +998,7 @@ export function startServer(port = PORT) {
         log("http.request", {
           method: request.method,
           path: requestUrl.pathname,
-          query: requestUrl.search,
+          queryKeys: [...new Set(requestUrl.searchParams.keys())],
           statusCode: response.statusCode,
           durationMs: Date.now() - started,
         });
@@ -943,10 +1007,12 @@ export function startServer(port = PORT) {
     route(request, response).catch((error) => routeError(response, error));
   });
   server.listen(port, HOST, () => {
-    console.log(`YT Comment Search running at http://${HOST}:${port}`);
+    const address = server.address();
+    const listeningPort = typeof address === "object" && address ? address.port : port;
+    console.log(`YT Comment Search running at http://${HOST}:${listeningPort}`);
     log("server.start", {
       host: HOST,
-      port,
+      port: listeningPort,
       dataDir: path.relative(ROOT_DIR, path.dirname(LOG_PATH)) || ".",
       logPath: LOG_PATH,
       hasApiKey: Boolean(YOUTUBE_API_KEY),
@@ -954,6 +1020,7 @@ export function startServer(port = PORT) {
   });
   if (!schedulerTimer) {
     schedulerTimer = setInterval(checkDailyBackfill, 60_000);
+    schedulerTimer.unref();
     checkDailyBackfill();
   }
   return server;

@@ -465,7 +465,13 @@ export class YouTubeApi {
           error instanceof YouTubeApiError &&
           ["commentsDisabled", "videoNotFound", "forbidden", "processingFailure"].includes(error.reason)
         ) {
-          return { comments, complete: false, cursor: null, unavailable: true };
+          return {
+            comments,
+            complete: false,
+            cursor: null,
+            unavailable: true,
+            unavailableReason: error.reason || "unavailable",
+          };
         }
         throw error;
       }

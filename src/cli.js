@@ -9,7 +9,7 @@ import {
   listWatchTerms,
   saveWatchChannel,
   saveWatchTerm,
-  searchComments,
+  searchCommentsAsync,
   stats,
 } from "./db.js";
 import { scanChannels } from "./scanner.js";
@@ -181,7 +181,7 @@ async function main() {
   if (command === "search") {
     const query = positionals.join(" ").trim();
     if (!query) throw new Error("Usage: search <query>");
-    const results = searchComments(query, {
+    const results = await searchCommentsAsync(query, {
       regexMode: Boolean(flags.regex),
       limit: Number(flags.limit || 50),
       sort: flags.sort || "relevance",

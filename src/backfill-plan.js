@@ -27,26 +27,46 @@ function normalizeItem(item, index) {
       state.last_comment_scan_at ||
       state.lastCommentScanAt,
     ),
+    commentScanStatus: String(
+      item.commentScanStatus ||
+      state.comment_scan_status ||
+      state.commentScanStatus ||
+      "",
+    ).trim(),
+    commentRetryAfter: cleanScanTimestamp(
+      item.commentRetryAfter ||
+      state.comment_retry_after ||
+      state.commentRetryAfter,
+    ),
   };
 }
 
-export function planBackfillCommentQueue(items = []) {
+function retryReady(item, nowIso) {
+  return !item.commentRetryAfter || item.commentRetryAfter <= nowIso;
+}
+
+export function planBackfillCommentQueue(items = [], { now = new Date() } = {}) {
   const normalized = items.map(normalizeItem);
-  const unfilled = normalized.filter((item) => item.commentSyncCursor || !item.lastCommentScanAt);
+  const currentTime = now instanceof Date ? now.toISOString() : new Date(now).toISOString();
+  const ready = normalized.filter((item) => retryReady(item, currentTime));
+  const deferredRetryCount = normalized.length - ready.length;
+  const unfilled = ready.filter((item) => item.commentSyncCursor || !item.lastCommentScanAt);
 
   if (unfilled.length) {
     return {
       phase: "comment-batches",
       items: unfilled,
       skippedPreviouslyScanned: normalized.length - unfilled.length,
+      deferredRetryCount,
     };
   }
 
   return {
-    phase: "refresh-comments",
-    items: [...normalized].sort(
+    phase: ready.length ? "refresh-comments" : "waiting-retry",
+    items: [...ready].sort(
       (left, right) => compareTimestamp(left.lastCommentScanAt, right.lastCommentScanAt) || left.index - right.index,
     ),
     skippedPreviouslyScanned: 0,
+    deferredRetryCount,
   };
 }

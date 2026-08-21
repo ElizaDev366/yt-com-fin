@@ -42,7 +42,7 @@
         </div>
       </section>
 
-      <section class="layout">
+      <section id="app-layout" class="layout">
         <aside class="setup">
           <section class="tool-panel">
             <div class="panel-head">
@@ -81,7 +81,7 @@
                 </label>
               </div>
               <label class="check-row">
-                <input name="regexMode" type="checkbox" />
+                <input id="scan-regex" name="regexMode" type="checkbox" />
                 <span>Regex matching</span>
               </label>
               <button id="scan-button" type="submit">Sync Archive</button>
@@ -144,7 +144,7 @@
               <div class="button-row">
                 <button id="backfill-button" type="button">Backfill All Channels</button>
                 <button id="save-backfill-button" type="submit" class="ghost">Save Daily</button>
-                <button id="reset-backfill-button" type="button" class="ghost">Reset Quota</button>
+                <button id="reset-backfill-button" type="button" class="ghost">Reset Backfill State</button>
               </div>
             </form>
             <div id="backfill-panel" class="job-panel" hidden>

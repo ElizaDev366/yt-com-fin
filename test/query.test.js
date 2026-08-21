@@ -1,7 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { compileMatchers, findTermMatches, ftsQuery, normalizeTerms, parseSearchTokens } from "../src/query.js";
+import {
+  assertSafeRegexPattern,
+  compileMatchers,
+  findTermMatches,
+  ftsQuery,
+  normalizeTerms,
+  parseSearchTokens,
+} from "../src/query.js";
 import { parseChannelInput } from "../src/youtube-api.js";
 
 test("normalizes repeated terms", () => {
@@ -16,6 +23,13 @@ test("matches plain terms case-insensitively", () => {
 test("matches regex terms", () => {
   const matchers = compileMatchers(["upload\\s+csr"], { regexMode: true });
   assert.deepEqual(findTermMatches("Upload   CSR now", matchers), ["upload\\s+csr"]);
+});
+
+test("rejects regex constructs that can cause explosive backtracking", () => {
+  assert.throws(() => assertSafeRegexPattern("(a+)+$"), /Nested or quantified-alternation/);
+  assert.throws(() => assertSafeRegexPattern("(a|aa)+$"), /Nested or quantified-alternation/);
+  assert.throws(() => assertSafeRegexPattern("(a)\\1"), /backreferences/);
+  assert.equal(assertSafeRegexPattern("upload\\s+csr|certificate.*request"), "upload\\s+csr|certificate.*request");
 });
 
 test("builds fts phrase query", () => {

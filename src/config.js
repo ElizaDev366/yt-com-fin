@@ -31,8 +31,13 @@ export const PORT = Number(process.env.PORT || 3333);
 export const HOST = process.env.HOST || "127.0.0.1";
 export const APP_BASE_URL = (process.env.APP_BASE_URL || "").replace(/\/+$/, "");
 export const SESSION_COOKIE_SECURE = process.env.SESSION_COOKIE_SECURE === "true";
+export const PUBLIC_REGISTRATION_ENABLED = process.env.PUBLIC_REGISTRATION_ENABLED === "true";
 export const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY || "";
 export const YOUTUBE_DAILY_QUOTA_UNITS = Number(process.env.YOUTUBE_DAILY_QUOTA_UNITS || 10000);
+export const REGEX_SEARCH_TIMEOUT_MS = Math.max(
+  250,
+  Math.min(Number(process.env.YT_COMMENT_SEARCH_REGEX_TIMEOUT_MS) || 5000, 30000),
+);
 
 export const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
 export const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";

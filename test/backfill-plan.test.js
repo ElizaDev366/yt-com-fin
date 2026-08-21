@@ -44,3 +44,24 @@ test("backfill refreshes oldest scanned videos after coverage is complete", () =
   assert.equal(plan.skippedPreviouslyScanned, 0);
   assert.deepEqual(plan.items.map((item) => item.video.id), ["oldest", "middle", "newer"]);
 });
+
+test("backfill defers unavailable videos until their retry date", () => {
+  const plan = planBackfillCommentQueue([
+    {
+      video: { id: "unavailable" },
+      state: {
+        last_comment_scan_at: "2026-01-03T00:00:00.000Z",
+        comment_scan_status: "unavailable:commentsDisabled",
+        comment_retry_after: "2026-01-10T00:00:00.000Z",
+      },
+    },
+    {
+      video: { id: "ready" },
+      state: { last_comment_scan_at: "2026-01-02T00:00:00.000Z" },
+    },
+  ], { now: new Date("2026-01-05T00:00:00.000Z") });
+
+  assert.equal(plan.phase, "refresh-comments");
+  assert.equal(plan.deferredRetryCount, 1);
+  assert.deepEqual(plan.items.map((item) => item.video.id), ["ready"]);
+});

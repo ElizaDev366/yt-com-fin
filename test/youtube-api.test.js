@@ -181,6 +181,22 @@ test("request does not retry a permanent YouTube error", async () => {
   assert.equal(youtube.quotaUnits, 1);
 });
 
+test("listComments returns a durable unavailable reason", async () => {
+  const youtube = new YouTubeApi("test-api-key", {
+    maxRequestRetries: 0,
+    fetchImpl: async () => response({
+      status: 403,
+      payload: { error: { message: "Comments disabled", errors: [{ reason: "commentsDisabled" }] } },
+    }),
+  });
+
+  const result = await youtube.listComments("video-1", 10, { includeReplies: false });
+
+  assert.equal(result.unavailable, true);
+  assert.equal(result.unavailableReason, "commentsDisabled");
+  assert.equal(result.cursor, null);
+});
+
 test("listUploadPage returns videos and a resumable cursor", async () => {
   const youtube = new FakeYouTubeApi([
     {

@@ -9,6 +9,8 @@ let activeBackfillJobId = "";
 let pollTimer = null;
 let backfillPollTimer = null;
 let currentUser = null;
+let hasUsers = false;
+let registrationAllowed = true;
 let ssoProviders = [];
 let termSets = [];
 let activeTermSetId = readUiPreference(ACTIVE_TERM_SET_STORAGE_KEY);
@@ -178,6 +180,8 @@ function renderAuth() {
   $("#auth-form").hidden = Boolean(currentUser);
   $("#user-panel").hidden = !currentUser;
   $("#term-set-controls").hidden = !currentUser;
+  $("#register-button").hidden = !registrationAllowed;
+  $("#app-layout").hidden = hasUsers && !currentUser;
   const providerIds = new Set(ssoProviders.map((provider) => provider.id));
   $("#sso-buttons").hidden = Boolean(currentUser) || providerIds.size === 0;
   $("#google-signin").hidden = !providerIds.has("google");
@@ -199,6 +203,7 @@ function syncTermSetForm() {
   if (!set) return;
   $("#term-set-name").value = set.name || "";
   $("#term-set-mode").value = set.match_mode || "any";
+  $("#scan-regex").checked = Boolean(set.regex_mode);
   $("#term-text").value = (set.terms || []).map((term) => term.term).join("\n");
   renderOptionalTerms(set.terms || []);
 }
@@ -220,6 +225,8 @@ function renderTermSets() {
 async function refreshAuth() {
   const payload = await fetchJson("/api/auth/me");
   currentUser = payload.user || null;
+  hasUsers = Boolean(payload.hasUsers);
+  registrationAllowed = Boolean(payload.registrationAllowed);
   ssoProviders = payload.ssoProviders || [];
   termSets = payload.termSets || [];
   if (currentUser && !activeTermSet() && termSets.length) setActiveTermSet(termSets[0].id);
@@ -261,6 +268,7 @@ async function saveActiveTermSet() {
     body: JSON.stringify({
       name: $("#term-set-name").value,
       matchMode: $("#term-set-mode").value,
+      regexMode: $("#scan-regex").checked,
       terms: lines($("#term-text").value),
     }),
   });
@@ -368,7 +376,7 @@ function renderBackfillSettings(settings = {}, quota = {}) {
   $("#backfill-enabled").checked = Boolean(settings.enabled);
   $("#backfill-time").value = settings.timeUtc || "09:00";
   quotaInput.value = Number(settings.maxQuotaUnits || quotaLimit);
-  $("#backfill-delay").value = Number(settings.requestDelayMs || 250);
+  $("#backfill-delay").value = Number(settings.requestDelayMs ?? 250);
   $("#backfill-videos").value = Number(settings.maxVideosPerChannel || 0);
   $("#backfill-comments").value = Number(settings.maxCommentsPerVideo || 0);
   const state = $("#backfill-state");
@@ -661,8 +669,12 @@ async function refreshRuns() {
 
 async function refreshAll() {
   await refreshAuth();
+  await refreshConfig();
+  if (hasUsers && !currentUser) {
+    setStatus("Sign in to access the archive.");
+    return;
+  }
   await Promise.all([
-    refreshConfig(),
     refreshStats(),
     refreshQuota(),
     refreshChannels(),
@@ -879,7 +891,7 @@ $("#reset-backfill-button").addEventListener("click", async () => {
     activeBackfillJobId = "";
     backfillPollTimer = null;
     renderBackfillSettings(payload.settings || {});
-    setBackfillJob({ status: "complete", message: "Local backfill quota state reset. You can run backfill again." });
+    setBackfillJob({ status: "complete", message: "Backfill scheduler state reset. Recorded quota usage is unchanged." });
     await refreshLogs();
   } catch (error) {
     setBackfillJob({ status: "failed", message: error.message });
@@ -976,6 +988,7 @@ $("#new-term-set-button").addEventListener("click", async () => {
       body: JSON.stringify({
         name: nextTermSetName(),
         matchMode: "any",
+        regexMode: $("#scan-regex").checked,
         terms: lines($("#term-text").value),
       }),
     });

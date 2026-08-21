@@ -1,0 +1,122 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+const dataDir = mkdtempSync(path.join(tmpdir(), "yt-comment-search-server-"));
+process.env.YT_COMMENT_SEARCH_DATA_DIR = dataDir;
+process.env.HOST = "127.0.0.1";
+process.env.PUBLIC_REGISTRATION_ENABLED = "false";
+process.env.YOUTUBE_DAILY_QUOTA_UNITS = "100";
+
+const { startServer } = await import(`../src/server.js?test=${Date.now()}`);
+const { closeDb, createUser, startRun, updateRun } = await import("../src/db.js");
+
+let server;
+
+test.before(async () => {
+  createUser("server-review", "review-password");
+  server = startServer(0);
+  await new Promise((resolve) => server.once("listening", resolve));
+});
+
+test.after(async () => {
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  closeDb();
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+function appUrl(pathname) {
+  return `http://127.0.0.1:${server.address().port}${pathname}`;
+}
+
+test("archive and diagnostic routes require authentication after bootstrap", async () => {
+  const channelResponse = await fetch(appUrl("/api/channels"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ input: "@anonymous" }),
+  });
+  const logsResponse = await fetch(appUrl("/api/logs"));
+  const configResponse = await fetch(appUrl("/api/config"));
+
+  assert.equal(channelResponse.status, 401);
+  assert.equal(logsResponse.status, 401);
+  assert.equal(configResponse.status, 200);
+});
+
+test("authenticated control requests succeed and oversized bodies are rejected", async () => {
+  const loginResponse = await fetch(appUrl("/api/auth/login"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "server-review", password: "review-password" }),
+  });
+  const cookie = loginResponse.headers.get("set-cookie").split(";", 1)[0];
+  const channelResponse = await fetch(appUrl("/api/channels"), {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie },
+    body: JSON.stringify({ input: "@authenticated" }),
+  });
+  const oversizedResponse = await fetch(appUrl("/api/channels"), {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie },
+    body: JSON.stringify({ input: "x".repeat(300 * 1024) }),
+  });
+
+  assert.equal(loginResponse.status, 200);
+  assert.equal(channelResponse.status, 201);
+  assert.equal(oversizedResponse.status, 413);
+});
+
+test("later public account registration is disabled by default", async () => {
+  const response = await fetch(appUrl("/api/auth/register"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "second-user", password: "review-password" }),
+  });
+
+  assert.equal(response.status, 403);
+});
+
+test("unsafe regex searches are rejected without blocking the server", async () => {
+  const loginResponse = await fetch(appUrl("/api/auth/login"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "server-review", password: "review-password" }),
+  });
+  const cookie = loginResponse.headers.get("set-cookie").split(";", 1)[0];
+  const regexResponse = await fetch(appUrl("/api/search?q=%28a%2B%29%2B%24&regex_mode=true"), {
+    headers: { cookie },
+  });
+  const configResponse = await fetch(appUrl("/api/config"));
+
+  assert.equal(regexResponse.status, 400);
+  assert.equal(configResponse.status, 200);
+});
+
+test("backfill reset is explicit that recorded quota remains", async () => {
+  const runId = startRun({
+    terms: [],
+    channelInputs: ["@quota"],
+    maxVideosPerChannel: 0,
+    maxCommentsPerVideo: 0,
+  });
+  updateRun(runId, { status: "complete", completedAt: new Date().toISOString(), quotaUnits: 10 });
+  const loginResponse = await fetch(appUrl("/api/auth/login"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "server-review", password: "review-password" }),
+  });
+  const cookie = loginResponse.headers.get("set-cookie").split(";", 1)[0];
+  const resetResponse = await fetch(appUrl("/api/backfill/reset"), {
+    method: "POST",
+    headers: { cookie },
+  });
+  const quotaResponse = await fetch(appUrl("/api/quota"), { headers: { cookie } });
+  const reset = await resetResponse.json();
+  const quota = await quotaResponse.json();
+
+  assert.equal(resetResponse.status, 200);
+  assert.match(reset.settings.lastMessage, /quota usage is unchanged/i);
+  assert.equal(quota.usedUnits, 10);
+});

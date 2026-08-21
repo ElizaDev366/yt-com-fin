@@ -10,6 +10,7 @@ import {
   listWatchChannels,
   listWatchTerms,
   markVideoCommentScan,
+  markVideoCommentUnavailable,
   saveWatchChannel,
   saveWatchTerm,
   startRun,
@@ -280,6 +281,23 @@ async function syncVideoComments({
       : null,
   });
 
+  if (result.unavailable) {
+    const unavailableReason = result.unavailableReason || "unavailable";
+    markVideoCommentUnavailable(video.id, unavailableReason);
+    totals.videosScanned += 1;
+    totals.quotaUnits = youtube.quotaUnits;
+    totals.message = `Deferred unavailable comments for ${video.title} (${unavailableReason}).`;
+    updateRunTotals(runId, totals);
+    progress(onProgress, {
+      phase: "comments-unavailable",
+      message: totals.message,
+      channel,
+      video,
+      totals: { ...totals },
+    });
+    return;
+  }
+
   if (!persistCursor) {
     saveCommentsForVideo({
       comments: result.comments,
@@ -361,7 +379,9 @@ export async function scanChannels({
   const shouldCoverageFirst = Boolean(coverageFirstBackfill) && !termsToMatch.length;
 
   for (const channelInput of channelsToScan) saveWatchChannel(channelInput);
-  for (const term of termsToMatch) saveWatchTerm(term);
+  if (!userId) {
+    for (const term of termsToMatch) saveWatchTerm(term);
+  }
 
   const runId = startRun({
     source,
@@ -391,7 +411,6 @@ export async function scanChannels({
     channelCount: channelsToScan.length,
     channelSample: channelsToScan.slice(0, 10),
     termCount: termsToMatch.length,
-    termSample: termsToMatch.slice(0, 10),
     maxVideosPerChannel: runLimitValue(cappedVideos),
     maxCommentsPerVideo: runLimitValue(cappedComments),
     quotaBudgetUnits: Number.isFinite(quotaBudgetUnits) ? quotaBudgetUnits : 0,
@@ -580,9 +599,12 @@ export async function scanChannels({
       const skippedMessage = plan.skippedPreviouslyScanned
         ? `; ${plan.skippedPreviouslyScanned} already-scanned video${plan.skippedPreviouslyScanned === 1 ? "" : "s"} deferred`
         : "";
+      const retryMessage = plan.deferredRetryCount
+        ? `; ${plan.deferredRetryCount} unavailable video${plan.deferredRetryCount === 1 ? "" : "s"} waiting for retry`
+        : "";
       progress(onProgress, {
         phase: plan.phase,
-        message: `Backfill queued ${plan.items.length} video${plan.items.length === 1 ? "" : "s"} for adaptive comment batches${skippedMessage}.`,
+        message: `Backfill queued ${plan.items.length} video${plan.items.length === 1 ? "" : "s"} for adaptive comment batches${skippedMessage}${retryMessage}.`,
         totals: { ...totals, quotaUnits: youtube.quotaUnits },
       });
 

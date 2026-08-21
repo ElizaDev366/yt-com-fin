@@ -38,6 +38,11 @@ Useful local settings:
 - `HOST`: bind address. Defaults to `127.0.0.1` for local-only access.
 - `PORT`: web server port. Defaults to `3333`.
 - `APP_BASE_URL`: public browser URL used for OAuth redirect URLs.
+- `PUBLIC_REGISTRATION_ENABLED`: set to `true` only when anyone who can reach
+  the app should be able to create an account. The first account can always be
+  created; later registrations are disabled by default.
+- `YT_COMMENT_SEARCH_REGEX_TIMEOUT_MS`: hard execution limit for isolated
+  local regex searches. Defaults to `5000` and is capped at 30 seconds.
 
 Create an account in the web UI to keep your match sets separate from other
 users. Each match set has its own terms and logic mode:
@@ -150,8 +155,9 @@ convert them to a handle or channel ID.
   `YT_COMMENT_SEARCH_LOG_MAX_BYTES` and `YT_COMMENT_SEARCH_LOG_BACKUP_COUNT`.
 - Scan results are cached in SQLite, so local searches are fast after comments
   have been fetched once.
-- Regex mode is supported for matching and local search, but patterns are capped
-  to avoid accidentally expensive searches.
+- Regex mode is stored with each match set. Potentially explosive constructs
+  such as backreferences and nested quantified groups are rejected, and local
+  regex searches run outside the web server thread with a hard timeout.
 
 ## Oracle Cloud Free
 

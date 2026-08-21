@@ -9,11 +9,17 @@ process.env.YT_COMMENT_SEARCH_DATA_DIR = dataDir;
 
 const {
   closeDb,
+  createTermSet,
+  createUser,
   deleteStaleCommentsForVideo,
   getDb,
   listVideoCommentCandidatesForChannel,
+  markVideoCommentUnavailable,
   saveWatchChannel,
   searchComments,
+  searchCommentsAsync,
+  searchMatchSet,
+  searchMatchSetAsync,
   upsertChannel,
   upsertComment,
   upsertVideo,
@@ -115,6 +121,21 @@ test("watch channels cache canonical channel IDs and candidate videos sort unfin
   assert.ok(candidates.some((item) => item.video.id === "video-3"));
 });
 
+test("unavailable comment scans persist a retry date", () => {
+  seedVideo("video-unavailable");
+  markVideoCommentUnavailable("video-unavailable", "commentsDisabled", {
+    timestamp: "2026-01-01T00:00:00.000Z",
+    retryDelayMs: 7 * 24 * 60 * 60 * 1000,
+  });
+
+  const candidate = listVideoCommentCandidatesForChannel(CHANNEL_ID)
+    .find((item) => item.video.id === "video-unavailable");
+
+  assert.equal(candidate.state.comment_scan_status, "unavailable:commentsDisabled");
+  assert.equal(candidate.state.comment_retry_after, "2026-01-08T00:00:00.000Z");
+  assert.equal(candidate.state.last_comment_scan_at, "2026-01-01T00:00:00.000Z");
+});
+
 test("write transactions roll back batched comment writes", () => {
   seedVideo("video-5");
 
@@ -137,7 +158,7 @@ test("write transactions roll back batched comment writes", () => {
   assert.equal(searchComments("temporary text").length, 0);
 });
 
-test("search comments can sort by date, likes, and video views", () => {
+test("search comments can sort by date, likes, and video views", async () => {
   seedVideo("sort-video-low-views", "2026-01-01T00:00:00.000Z", 10);
   seedVideo("sort-video-high-views", "2026-01-02T00:00:00.000Z", 5000);
   seedVideo("sort-video-mid-views", "2026-01-03T00:00:00.000Z", 250);
@@ -174,4 +195,57 @@ test("search comments can sort by date, likes, and video views", () => {
   assert.equal(searchComments("sortingneedle", { sort: "date_asc" })[0].comment_id, "sort-comment-old-liked");
   assert.equal(searchComments("sortingneedle", { sort: "likes_desc" })[0].comment_id, "sort-comment-old-liked");
   assert.equal(searchComments("sortingneedle", { sort: "views_desc" })[0].comment_id, "sort-comment-viewed");
+  assert.equal(
+    (await searchCommentsAsync("sortingneedle", { regexMode: true, sort: "likes_desc" }))[0].comment_id,
+    "sort-comment-old-liked",
+  );
+});
+
+test("match-set searches filter the full archive before limiting results", async () => {
+  seedVideo("scale-video", "2026-01-10T00:00:00.000Z");
+  const database = getDb();
+  const insert = database.prepare(`
+    INSERT INTO comments (
+      id, video_id, channel_id, author, text, like_count, published_at,
+      source, fetched_at
+    ) VALUES (?, 'scale-video', ?, '', ?, 0, ?, 'api', ?)
+  `);
+  const recentAt = "2026-01-10T00:00:00.000Z";
+  database.exec("BEGIN");
+  for (let index = 0; index < 50000; index += 1) {
+    insert.run(`scale-new-${index}`, CHANNEL_ID, "ordinary scale text", recentAt, recentAt);
+  }
+  insert.run("scale-old-match", CHANNEL_ID, "uniquely-old-match", "2000-01-01T00:00:00.000Z", recentAt);
+  database.exec("COMMIT");
+
+  const plainResults = searchMatchSet({ terms: ["uniquely-old-match"], limit: 10 });
+  const regexResults = await searchCommentsAsync("uniquely-old-match", { regexMode: true, limit: 10 });
+
+  assert.equal(plainResults[0].comment_id, "scale-old-match");
+  assert.equal(regexResults[0].comment_id, "scale-old-match");
+});
+
+test("term sets persist regex mode and use it when showing cached results", async () => {
+  seedVideo("regex-set-video");
+  upsertComment({
+    id: "regex-set-comment",
+    videoId: "regex-set-video",
+    channelId: CHANNEL_ID,
+    text: "Upload   CSR now",
+  });
+  const user = createUser("regex-review", "review-password");
+  const termSet = createTermSet(user.id, {
+    name: "Regex set",
+    regexMode: true,
+    terms: ["upload\\s+csr"],
+  });
+
+  const results = await searchMatchSetAsync({
+    terms: termSet.terms.map((term) => term.term),
+    matchMode: termSet.match_mode,
+    regexMode: termSet.regex_mode,
+  });
+
+  assert.equal(termSet.regex_mode, true);
+  assert.equal(results[0].comment_id, "regex-set-comment");
 });
