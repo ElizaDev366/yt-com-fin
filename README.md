@@ -38,6 +38,10 @@ Useful local settings:
 - `HOST`: bind address. Defaults to `127.0.0.1` for local-only access.
 - `PORT`: web server port. Defaults to `3333`.
 - `APP_BASE_URL`: public browser URL used for OAuth redirect URLs.
+- `LOCAL_AUTH_ENABLED`: set to `false` to disable username/password login and
+  account creation.
+- `AUTH_ALLOWED_PROVIDERS`: comma-separated OAuth provider allowlist. Use
+  `google` to force Google-only sign-in.
 - `PUBLIC_REGISTRATION_ENABLED`: set to `true` only when anyone who can reach
   the app should be able to create an account. The first account can always be
   created; later registrations are disabled by default.
@@ -60,6 +64,8 @@ Google:
 - Set `APP_BASE_URL`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET`.
 - Add this authorized redirect URI in Google Cloud:
   `APP_BASE_URL/api/auth/google/callback`.
+- To require Google sign-in, set `LOCAL_AUTH_ENABLED=false` and
+  `AUTH_ALLOWED_PROVIDERS=google`.
 
 Apple:
 

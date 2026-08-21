@@ -101,12 +101,17 @@ YT_COMMENT_SEARCH_DATA_DIR=/home/ubuntu/yt-comment-search-data
 HOST=0.0.0.0
 PORT=3333
 SESSION_COOKIE_SECURE=false
+LOCAL_AUTH_ENABLED=true
+AUTH_ALLOWED_PROVIDERS=google,apple
 PUBLIC_REGISTRATION_ENABLED=false
 APP_BASE_URL=http://YOUR_PUBLIC_IP:3333
 ```
 
 If you later put the app behind HTTPS, change `APP_BASE_URL` to the HTTPS URL
 and set `SESSION_COOKIE_SECURE=true`.
+
+To require Google sign-in, configure Google OAuth, then set
+`LOCAL_AUTH_ENABLED=false` and `AUTH_ALLOWED_PROVIDERS=google`.
 
 ## 5. Open Network Access
 

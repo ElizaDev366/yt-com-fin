@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   APP_BASE_URL,
   HOST,
+  LOCAL_AUTH_ENABLED,
   PORT,
   PUBLIC_REGISTRATION_ENABLED,
   ROOT_DIR,
@@ -170,6 +171,16 @@ function requireControlUser(request) {
 
 function registrationAllowed() {
   return userCount() === 0 || PUBLIC_REGISTRATION_ENABLED;
+}
+
+function localRegistrationAllowed() {
+  return LOCAL_AUTH_ENABLED && registrationAllowed();
+}
+
+function requireLocalAuth() {
+  if (!LOCAL_AUTH_ENABLED) {
+    throw Object.assign(new Error("Username/password sign-in is disabled. Use Google sign-in."), { statusCode: 403 });
+  }
 }
 
 function pathPart(pathname, prefix) {
@@ -639,7 +650,8 @@ async function route(request, response) {
     sendJson(response, 200, {
       user,
       hasUsers: userCount() > 0,
-      registrationAllowed: registrationAllowed(),
+      localAuthEnabled: LOCAL_AUTH_ENABLED,
+      registrationAllowed: localRegistrationAllowed(),
       ssoProviders: enabledOAuthProviders(),
       termSets: user ? listTermSets(user.id) : [],
     });
@@ -652,11 +664,12 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/auth/register" && request.method === "POST") {
-    if (!registrationAllowed()) {
+    requireLocalAuth();
+    if (!localRegistrationAllowed()) {
       throw Object.assign(new Error("New account registration is disabled."), { statusCode: 403 });
     }
     const body = await readJson(request);
-    if (!registrationAllowed()) {
+    if (!localRegistrationAllowed()) {
       throw Object.assign(new Error("New account registration is disabled."), { statusCode: 403 });
     }
     const nextUser = createUser(body.username, body.password);
@@ -671,6 +684,7 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/auth/login" && request.method === "POST") {
+    requireLocalAuth();
     const body = await readJson(request);
     const nextUser = authenticateUser(body.username, body.password);
     const session = createSession(nextUser.id);
@@ -833,6 +847,7 @@ async function route(request, response) {
   if (requestUrl.pathname === "/api/config" && request.method === "GET") {
     sendJson(response, 200, {
       hasApiKey: Boolean(YOUTUBE_API_KEY),
+      localAuthEnabled: LOCAL_AUTH_ENABLED,
       ssoProviders: enabledOAuthProviders(),
     });
     return;

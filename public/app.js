@@ -10,6 +10,7 @@ let pollTimer = null;
 let backfillPollTimer = null;
 let currentUser = null;
 let hasUsers = false;
+let localAuthEnabled = true;
 let registrationAllowed = true;
 let ssoProviders = [];
 let termSets = [];
@@ -179,6 +180,7 @@ function renderOptionalTerms(terms) {
 
 async function refreshConfig() {
   const config = await fetchJson("/api/config");
+  localAuthEnabled = config.localAuthEnabled !== false;
   ssoProviders = config.ssoProviders || ssoProviders;
   const state = $("#api-key-state");
   state.textContent = config.hasApiKey ? "API key ready" : "API key missing";
@@ -187,10 +189,10 @@ async function refreshConfig() {
 }
 
 function renderAuth() {
-  $("#auth-form").hidden = Boolean(currentUser);
+  $("#auth-form").hidden = Boolean(currentUser) || !localAuthEnabled;
   $("#user-panel").hidden = !currentUser;
   $("#term-set-controls").hidden = !currentUser;
-  $("#register-button").hidden = !registrationAllowed;
+  $("#register-button").hidden = !localAuthEnabled || !registrationAllowed;
   $("#app-layout").hidden = hasUsers && !currentUser;
   const providerIds = new Set(ssoProviders.map((provider) => provider.id));
   $("#sso-buttons").hidden = Boolean(currentUser) || providerIds.size === 0;
@@ -236,6 +238,7 @@ async function refreshAuth() {
   const payload = await fetchJson("/api/auth/me");
   currentUser = payload.user || null;
   hasUsers = Boolean(payload.hasUsers);
+  localAuthEnabled = payload.localAuthEnabled !== false;
   registrationAllowed = Boolean(payload.registrationAllowed);
   ssoProviders = payload.ssoProviders || [];
   termSets = payload.termSets || [];

@@ -8,6 +8,7 @@ import {
   APPLE_PRIVATE_KEY,
   APPLE_PRIVATE_KEY_PATH,
   APPLE_TEAM_ID,
+  AUTH_ALLOWED_PROVIDERS,
   GOOGLE_CLIENT_ID,
   GOOGLE_CLIENT_SECRET,
 } from "./config.js";
@@ -15,6 +16,7 @@ import {
 const JWKS_CACHE_MS = 60 * 60 * 1000;
 const CLOCK_SKEW_SECONDS = 60;
 const jwksCache = new Map();
+const allowedProviderIds = new Set(AUTH_ALLOWED_PROVIDERS);
 
 class OAuthError extends Error {
   constructor(message, statusCode = 400) {
@@ -65,7 +67,7 @@ function providerDefinition(providerId) {
 export function enabledOAuthProviders() {
   return ["google", "apple"]
     .map(providerDefinition)
-    .filter((provider) => provider?.configured)
+    .filter((provider) => provider?.configured && allowedProviderIds.has(provider.id))
     .map((provider) => ({
       id: provider.id,
       label: provider.label,
@@ -74,7 +76,7 @@ export function enabledOAuthProviders() {
 
 export function oauthProvider(providerId) {
   const provider = providerDefinition(providerId);
-  if (!provider?.configured) {
+  if (!provider?.configured || !allowedProviderIds.has(provider.id)) {
     throw new OAuthError("That sign-in provider is not configured.", 404);
   }
   return provider;
