@@ -9,6 +9,7 @@ process.env.YT_COMMENT_SEARCH_DATA_DIR = dataDir;
 
 const {
   closeDb,
+  authenticateUser,
   createTermSet,
   createUser,
   deleteStaleCommentsForVideo,
@@ -145,6 +146,28 @@ test("watch channels expose readable sync inputs and merge resolved duplicates",
   assert.equal(rows.length, 1);
   assert.equal(rows[0].input, "https://www.youtube.com/@readableasmr");
   assert.equal(rows[0].sync_input, "https://www.youtube.com/@readableasmr");
+});
+
+test("local auth validation returns client error status codes", () => {
+  assert.throws(
+    () => createUser("bad@example.com", "review-password"),
+    (error) => error.statusCode === 400 && /Usernames must be/.test(error.message),
+  );
+  assert.throws(
+    () => createUser("valid-user", "short"),
+    (error) => error.statusCode === 400 && /Passwords must be/.test(error.message),
+  );
+
+  createUser("valid-user", "review-password");
+
+  assert.throws(
+    () => createUser("valid-user", "review-password"),
+    (error) => error.statusCode === 409 && /already taken/.test(error.message),
+  );
+  assert.throws(
+    () => authenticateUser("valid-user", "wrong-password"),
+    (error) => error.statusCode === 401 && /Invalid username or password/.test(error.message),
+  );
 });
 
 test("unavailable comment scans persist a retry date", () => {

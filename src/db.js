@@ -362,14 +362,19 @@ function migrateCommentFtsRowIds() {
 function normalizeUsername(username) {
   const clean = String(username || "").trim();
   if (!/^[A-Za-z0-9_.-]{3,40}$/.test(clean)) {
-    throw new Error("Usernames must be 3-40 letters, numbers, dots, dashes, or underscores.");
+    throw Object.assign(
+      new Error("Usernames must be 3-40 letters, numbers, dots, dashes, or underscores."),
+      { statusCode: 400 },
+    );
   }
   return clean;
 }
 
 function normalizePassword(password) {
   const clean = String(password || "");
-  if (clean.length < 8) throw new Error("Passwords must be at least 8 characters.");
+  if (clean.length < 8) {
+    throw Object.assign(new Error("Passwords must be at least 8 characters."), { statusCode: 400 });
+  }
   return clean;
 }
 
@@ -770,10 +775,10 @@ export function createUser(username, password) {
     db.prepare(`
       INSERT INTO users (id, username, password_hash, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?)
-    `).run(id, cleanUsername, hashPassword(password), timestamp, timestamp);
+  `).run(id, cleanUsername, hashPassword(password), timestamp, timestamp);
   } catch (error) {
     if (String(error.message || "").includes("UNIQUE")) {
-      throw new Error("That username is already taken.");
+      throw Object.assign(new Error("That username is already taken."), { statusCode: 409 });
     }
     throw error;
   }
@@ -786,7 +791,7 @@ export function authenticateUser(username, password) {
   const cleanUsername = normalizeUsername(username);
   const row = db.prepare("SELECT * FROM users WHERE username = ? COLLATE NOCASE").get(cleanUsername);
   if (!row || !verifyPassword(password, row.password_hash)) {
-    throw new Error("Invalid username or password.");
+    throw Object.assign(new Error("Invalid username or password."), { statusCode: 401 });
   }
   return publicUser(row);
 }
