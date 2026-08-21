@@ -56,6 +56,10 @@ const jobs = new Map();
 const oauthStates = new Map();
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
+export const FIXED_BACKFILL_SCHEDULE = Object.freeze({
+  timeLocal: "04:00",
+  timeZone: "America/New_York",
+});
 let schedulerTimer = null;
 let activeBackfillJobId = "";
 
@@ -574,22 +578,63 @@ function startBackfillJob({ reason = "manual" } = {}) {
   return job;
 }
 
-function utcDateKey(date) {
-  return date.toISOString().slice(0, 10);
+function timeZoneParts(date, timeZone) {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = Object.fromEntries(
+    formatter.formatToParts(date)
+      .filter((part) => part.type !== "literal")
+      .map((part) => [part.type, Number(part.value)]),
+  );
+  return {
+    year: parts.year,
+    month: parts.month,
+    day: parts.day,
+    hour: parts.hour,
+    minute: parts.minute,
+  };
 }
 
-function dailyBackfillDue(settings, now = new Date()) {
+function timeZoneDateKey(date, timeZone) {
+  const parts = timeZoneParts(date, timeZone);
+  return [
+    String(parts.year).padStart(4, "0"),
+    String(parts.month).padStart(2, "0"),
+    String(parts.day).padStart(2, "0"),
+  ].join("-");
+}
+
+function safeTimeZoneDateKey(value, timeZone) {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "";
+  return timeZoneDateKey(date, timeZone);
+}
+
+function backfillSchedule(settings = {}) {
+  const timeLocal = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(settings.timeLocal || ""))
+    ? settings.timeLocal
+    : FIXED_BACKFILL_SCHEDULE.timeLocal;
+  return {
+    timeLocal,
+    timeZone: settings.timeZone || FIXED_BACKFILL_SCHEDULE.timeZone,
+  };
+}
+
+export function dailyBackfillDue(settings, now = new Date()) {
   if (!settings.enabled || anyJobRunning()) return false;
-  const [hour, minute] = settings.timeUtc.split(":").map(Number);
-  const scheduled = new Date(Date.UTC(
-    now.getUTCFullYear(),
-    now.getUTCMonth(),
-    now.getUTCDate(),
-    hour,
-    minute,
-  ));
-  if (now < scheduled) return false;
-  if (settings.lastStartedAt && utcDateKey(new Date(settings.lastStartedAt)) === utcDateKey(now)) {
+  const { timeLocal, timeZone } = backfillSchedule(settings);
+  const [hour, minute] = timeLocal.split(":").map(Number);
+  const nowParts = timeZoneParts(now, timeZone);
+  if (nowParts.hour !== hour || nowParts.minute !== minute) return false;
+  const todayKey = timeZoneDateKey(now, timeZone);
+  if (settings.lastStartedAt && safeTimeZoneDateKey(settings.lastStartedAt, timeZone) === todayKey) {
     return false;
   }
   return true;
@@ -600,7 +645,8 @@ function checkDailyBackfill() {
   if (!dailyBackfillDue(settings)) return;
   try {
     log("backfill.daily.due", {
-      timeUtc: settings.timeUtc,
+      timeLocal: settings.timeLocal,
+      timeZone: settings.timeZone,
       nextChannelIndex: settings.nextChannelIndex,
     });
     startBackfillJob({ reason: "daily" });

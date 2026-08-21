@@ -109,65 +109,19 @@
             </div>
           </section>
 
-          <section class="tool-panel">
+          <section class="tool-panel quota-summary">
             <div class="panel-head">
-              <h2>Backfill</h2>
-              <span id="backfill-state" class="pill">Idle</span>
+              <h2>Daily Quota</h2>
+              <span id="quota-state" class="pill">Checking</span>
             </div>
-            <form id="backfill-form" class="stack">
-              <label class="check-row">
-                <input id="backfill-enabled" name="enabled" type="checkbox" />
-                <span>Daily safe backfill</span>
-              </label>
-              <div class="form-grid">
-                <label>
-                  <span>UTC time</span>
-                  <input id="backfill-time" name="timeUtc" type="time" value="09:00" />
-                </label>
-                <label>
-                  <span>Daily quota cap</span>
-                  <input id="backfill-quota" name="maxQuotaUnits" type="number" min="1" max="10000" value="10000" />
-                </label>
-                <label>
-                  <span>Delay ms</span>
-                  <input id="backfill-delay" name="requestDelayMs" type="number" min="0" max="10000" value="250" />
-                </label>
-                <label>
-                  <span>Videos/channel</span>
-                  <input id="backfill-videos" name="maxVideosPerChannel" type="number" min="0" value="0" />
-                </label>
-                <label>
-                  <span>Comments/video</span>
-                  <input id="backfill-comments" name="maxCommentsPerVideo" type="number" min="0" value="0" />
-                </label>
-              </div>
-              <div class="button-row">
-                <button id="backfill-button" type="button">Backfill All Channels</button>
-                <button id="save-backfill-button" type="submit" class="ghost">Save Daily</button>
-                <button id="reset-backfill-button" type="button" class="ghost">Reset Backfill State</button>
-              </div>
-            </form>
-            <div id="backfill-panel" class="job-panel" hidden>
-              <div class="progress-dot" aria-hidden="true"></div>
-              <div>
-                <b id="backfill-job-state">Starting</b>
-                <small id="backfill-message"></small>
-              </div>
+            <div class="quota-bar" aria-hidden="true">
+              <span id="quota-bar-fill"></span>
             </div>
-            <div class="quota-summary">
-              <div class="panel-head compact-head">
-                <h3>Daily Quota</h3>
-                <span id="quota-state" class="pill">Checking</span>
-              </div>
-              <div class="quota-bar" aria-hidden="true">
-                <span id="quota-bar-fill"></span>
-              </div>
-              <div class="quota-grid">
-                <span><b id="quota-used">0 / 0</b><small>used</small></span>
-                <span><b id="quota-remaining">0</b><small>remaining</small></span>
-              </div>
-              <small id="quota-window" class="muted">Local estimate from this app.</small>
+            <div class="quota-grid">
+              <span><b id="quota-used">0 / 0</b><small>used</small></span>
+              <span><b id="quota-remaining">0</b><small>remaining</small></span>
             </div>
+            <small id="quota-window" class="muted">Local estimate from this app.</small>
           </section>
 
           <section class="tool-panel">

@@ -140,15 +140,15 @@ convert them to a handle or channel ID.
 - Runs upsert comments, so repeated syncs update cached text, authors, likes,
   timestamps, and new comments. Full per-video syncs also remove stale local
   comments that no longer appear in the API.
-- The Backfill panel can run a terms-free archive sync across all saved
-  channels. It caches resolved channel IDs, checks recent uploads, incrementally
-  discovers older uploads, then builds the comment queue from local videos.
-  Backfill fetches the first top-level comment page in 10-comment batches and
-  resumes continuation pages in up to 100-comment batches, then refreshes
-  already-filled videos after initial coverage is complete. It uses a
-  configurable request delay and pauses when the current Pacific Time quota day
-  reaches the configured daily quota cap.
-- The Backfill panel also shows a local daily quota estimate for the current
+- The server runs a fixed daily terms-free archive backfill across all saved
+  channels at 4:00 AM `America/New_York` time. It caches resolved channel IDs,
+  checks recent uploads, incrementally discovers older uploads, then builds the
+  comment queue from local videos. Backfill fetches the first top-level comment
+  page in 10-comment batches and resumes continuation pages in up to
+  100-comment batches, then refreshes already-filled videos after initial
+  coverage is complete. It uses a fixed request delay and pauses when the
+  current Pacific Time quota day reaches the configured quota limit.
+- The Daily Quota panel shows a local daily quota estimate for the current
   Pacific Time quota day. Set `YOUTUBE_DAILY_QUOTA_UNITS` if Google grants the
   project a non-default daily limit. Google Cloud Console remains the source of
   truth when other apps or API keys share the same project quota.

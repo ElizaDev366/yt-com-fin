@@ -5,9 +5,7 @@ const ACTIVE_TERM_SET_STORAGE_KEY = "ytcs.activeTermSetId";
 let browserStorageEnabled = true;
 let browserStorageWarningLogged = false;
 let activeJobId = "";
-let activeBackfillJobId = "";
 let pollTimer = null;
-let backfillPollTimer = null;
 let currentUser = null;
 let hasUsers = false;
 let localAuthEnabled = true;
@@ -371,45 +369,6 @@ async function refreshLogs() {
   renderLogs(payload.logs || []);
 }
 
-function backfillPayloadFromForm() {
-  const quotaFallback = Number($("#backfill-quota").max || 10000);
-  return {
-    enabled: $("#backfill-enabled").checked,
-    timeUtc: $("#backfill-time").value || "09:00",
-    maxQuotaUnits: Number($("#backfill-quota").value || quotaFallback),
-    requestDelayMs: Number($("#backfill-delay").value || 250),
-    maxVideosPerChannel: Number($("#backfill-videos").value || 0),
-    maxCommentsPerVideo: Number($("#backfill-comments").value || 0),
-  };
-}
-
-function renderBackfillSettings(settings = {}, quota = {}) {
-  const quotaLimit = Number(quota.dailyLimitUnits || 10000);
-  const quotaInput = $("#backfill-quota");
-  quotaInput.max = String(quotaLimit);
-  $("#backfill-enabled").checked = Boolean(settings.enabled);
-  $("#backfill-time").value = settings.timeUtc || "09:00";
-  quotaInput.value = Number(settings.maxQuotaUnits || quotaLimit);
-  $("#backfill-delay").value = Number(settings.requestDelayMs ?? 250);
-  $("#backfill-videos").value = Number(settings.maxVideosPerChannel || 0);
-  $("#backfill-comments").value = Number(settings.maxCommentsPerVideo || 0);
-  const state = $("#backfill-state");
-  state.textContent = settings.enabled ? "Daily on" : "Daily off";
-  state.dataset.state = settings.enabled ? "ready" : "";
-  if (settings.lastMessage) setStatus(settings.lastMessage);
-}
-
-async function refreshBackfill() {
-  const payload = await fetchJson("/api/backfill");
-  renderBackfillSettings(payload.settings || {}, payload.quota || {});
-  if (payload.activeJob?.id) {
-    activeBackfillJobId = payload.activeJob.id;
-    setBackfillJob(payload.activeJob);
-    clearTimeout(backfillPollTimer);
-    backfillPollTimer = setTimeout(pollBackfillJob, 1200);
-  }
-}
-
 function removeButton(label, onClick) {
   const button = document.createElement("button");
   button.type = "button";
@@ -693,7 +652,6 @@ async function refreshAll() {
     refreshRuns(),
     refreshLogs(),
   ];
-  if (currentUser) refreshTasks.push(refreshBackfill());
   await Promise.all(refreshTasks);
   await refreshTerms();
   await refreshMatches();
@@ -705,17 +663,6 @@ function setJob(job) {
   panel.dataset.status = job.status;
   $("#job-state").textContent = job.status;
   $("#job-message").textContent = job.message || "";
-  $("#scan-button").disabled = job.status === "running";
-  $("#backfill-button").disabled = job.status === "running";
-}
-
-function setBackfillJob(job) {
-  const panel = $("#backfill-panel");
-  panel.hidden = false;
-  panel.dataset.status = job.status;
-  $("#backfill-job-state").textContent = job.status;
-  $("#backfill-message").textContent = job.message || "";
-  $("#backfill-button").disabled = job.status === "running";
   $("#scan-button").disabled = job.status === "running";
 }
 
@@ -733,42 +680,13 @@ async function pollJob() {
     activeJobId = "";
     pollTimer = null;
     $("#scan-button").disabled = false;
-    $("#backfill-button").disabled = false;
     await refreshAll();
   } catch (error) {
     activeJobId = "";
     pollTimer = null;
     $("#scan-button").disabled = false;
-    $("#backfill-button").disabled = false;
     setJob({ status: "failed", message: `Job polling failed: ${error.message}` });
     setStatus(`Job polling failed: ${error.message}`);
-    await refreshLogs().catch(() => {});
-  }
-}
-
-async function pollBackfillJob() {
-  if (!activeBackfillJobId) return;
-  try {
-    const job = await fetchJson(`/api/jobs/${activeBackfillJobId}`);
-    setBackfillJob(job);
-    await refreshLogs();
-    await refreshQuota();
-    if (job.status === "running") {
-      backfillPollTimer = setTimeout(pollBackfillJob, 1200);
-      return;
-    }
-    activeBackfillJobId = "";
-    backfillPollTimer = null;
-    $("#backfill-button").disabled = false;
-    $("#scan-button").disabled = false;
-    await refreshAll();
-  } catch (error) {
-    activeBackfillJobId = "";
-    backfillPollTimer = null;
-    $("#backfill-button").disabled = false;
-    $("#scan-button").disabled = false;
-    setBackfillJob({ status: "failed", message: `Backfill polling failed: ${error.message}` });
-    setStatus(`Backfill polling failed: ${error.message}`);
     await refreshLogs().catch(() => {});
   }
 }
@@ -861,54 +779,6 @@ $("#term-form").addEventListener("submit", async (event) => {
   });
   event.currentTarget.reset();
   await refreshAll();
-});
-
-$("#backfill-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  try {
-    const payload = await fetchJson("/api/backfill", {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(backfillPayloadFromForm()),
-    });
-    renderBackfillSettings(payload.settings || {});
-    setStatus("Daily backfill settings saved.");
-  } catch (error) {
-    setStatus(error.message);
-  }
-});
-
-$("#backfill-button").addEventListener("click", async () => {
-  try {
-    clearTimeout(backfillPollTimer);
-    await fetchJson("/api/backfill", {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(backfillPayloadFromForm()),
-    });
-    $("#backfill-button").disabled = true;
-    const job = await fetchJson("/api/backfill/run", { method: "POST" });
-    activeBackfillJobId = job.id;
-    setBackfillJob(job);
-    pollBackfillJob();
-  } catch (error) {
-    $("#backfill-button").disabled = false;
-    setBackfillJob({ status: "failed", message: error.message });
-  }
-});
-
-$("#reset-backfill-button").addEventListener("click", async () => {
-  try {
-    clearTimeout(backfillPollTimer);
-    const payload = await fetchJson("/api/backfill/reset", { method: "POST" });
-    activeBackfillJobId = "";
-    backfillPollTimer = null;
-    renderBackfillSettings(payload.settings || {});
-    setBackfillJob({ status: "complete", message: "Backfill scheduler state reset. Recorded quota usage is unchanged." });
-    await refreshLogs();
-  } catch (error) {
-    setBackfillJob({ status: "failed", message: error.message });
-  }
 });
 
 $("#auth-form").addEventListener("submit", async (event) => {

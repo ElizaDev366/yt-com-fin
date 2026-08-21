@@ -472,7 +472,9 @@ function uniqueOauthUsername(profile) {
 }
 
 const DEFAULT_BACKFILL_SETTINGS = {
-  enabled: false,
+  enabled: true,
+  timeLocal: "04:00",
+  timeZone: "America/New_York",
   timeUtc: "09:00",
   maxQuotaUnits: dailyQuotaLimitUnits(),
   requestDelayMs: 250,
@@ -572,17 +574,14 @@ function writeJsonSetting(key, value) {
 
 function normalizeBackfillSettings(patch = {}) {
   return {
-    enabled: Boolean(patch.enabled),
-    timeUtc: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(patch.timeUtc || ""))
-      ? patch.timeUtc
-      : DEFAULT_BACKFILL_SETTINGS.timeUtc,
-    maxQuotaUnits: Math.max(
-      1,
-      Math.min(Number(patch.maxQuotaUnits) || DEFAULT_BACKFILL_SETTINGS.maxQuotaUnits, dailyQuotaLimitUnits()),
-    ),
-    requestDelayMs: Math.max(0, Math.min(Number(patch.requestDelayMs) || 0, 10000)),
-    maxVideosPerChannel: Math.max(0, Math.floor(Number(patch.maxVideosPerChannel) || 0)),
-    maxCommentsPerVideo: Math.max(0, Math.floor(Number(patch.maxCommentsPerVideo) || 0)),
+    enabled: true,
+    timeLocal: DEFAULT_BACKFILL_SETTINGS.timeLocal,
+    timeZone: DEFAULT_BACKFILL_SETTINGS.timeZone,
+    timeUtc: DEFAULT_BACKFILL_SETTINGS.timeUtc,
+    maxQuotaUnits: dailyQuotaLimitUnits(),
+    requestDelayMs: DEFAULT_BACKFILL_SETTINGS.requestDelayMs,
+    maxVideosPerChannel: DEFAULT_BACKFILL_SETTINGS.maxVideosPerChannel,
+    maxCommentsPerVideo: DEFAULT_BACKFILL_SETTINGS.maxCommentsPerVideo,
     lastStartedAt: String(patch.lastStartedAt || ""),
     lastCompletedAt: String(patch.lastCompletedAt || ""),
     lastRunId: String(patch.lastRunId || ""),

@@ -13,6 +13,7 @@ const {
   createTermSet,
   createUser,
   deleteStaleCommentsForVideo,
+  getBackfillSettings,
   getDb,
   listWatchChannels,
   listVideoCommentCandidatesForChannel,
@@ -22,6 +23,7 @@ const {
   searchCommentsAsync,
   searchMatchSet,
   searchMatchSetAsync,
+  updateBackfillSettings,
   upsertChannel,
   upsertComment,
   upsertVideo,
@@ -168,6 +170,31 @@ test("local auth validation returns client error status codes", () => {
     () => authenticateUser("valid-user", "wrong-password"),
     (error) => error.statusCode === 401 && /Invalid username or password/.test(error.message),
   );
+});
+
+test("backfill scheduler settings are fixed server defaults", () => {
+  updateBackfillSettings({
+    enabled: false,
+    timeLocal: "23:30",
+    timeZone: "UTC",
+    timeUtc: "23:30",
+    maxQuotaUnits: 1,
+    requestDelayMs: 9999,
+    maxVideosPerChannel: 3,
+    maxCommentsPerVideo: 7,
+    nextChannelIndex: 2,
+  });
+
+  const settings = getBackfillSettings();
+
+  assert.equal(settings.enabled, true);
+  assert.equal(settings.timeLocal, "04:00");
+  assert.equal(settings.timeZone, "America/New_York");
+  assert.equal(settings.timeUtc, "09:00");
+  assert.equal(settings.requestDelayMs, 250);
+  assert.equal(settings.maxVideosPerChannel, 0);
+  assert.equal(settings.maxCommentsPerVideo, 0);
+  assert.equal(settings.nextChannelIndex, 2);
 });
 
 test("unavailable comment scans persist a retry date", () => {

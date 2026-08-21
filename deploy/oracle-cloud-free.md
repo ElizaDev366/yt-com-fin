@@ -229,21 +229,11 @@ your-domain.example {
 The daily Backfill scheduler runs inside the Node server process. With
 `systemd` enabled, it keeps running after logout and starts again after reboot.
 
-In the web UI:
+Add archive channels in the web UI. The scheduler runs automatically at
+4:00 AM `America/New_York` time with daylight saving handled by Node's timezone
+rules.
 
-1. Add archive channels.
-2. Check **Daily safe backfill**.
-3. Set the time in UTC.
-4. Click **Save Daily**.
-
-For 5 AM Eastern time:
-
-- During daylight saving time, use `09:00` UTC.
-- During standard time, use `10:00` UTC.
-
-If the server is down for the entire scheduled day, that day's run is missed.
-If the server starts after the scheduled time on the same UTC day, it checks
-immediately and can run the daily backfill then.
+If the server is down during the scheduled minute, that day's run is missed.
 
 ## 10. Backups
 

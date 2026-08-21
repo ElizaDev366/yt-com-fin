@@ -11,7 +11,7 @@ process.env.LOCAL_AUTH_ENABLED = "true";
 process.env.PUBLIC_REGISTRATION_ENABLED = "false";
 process.env.YOUTUBE_DAILY_QUOTA_UNITS = "100";
 
-const { startServer } = await import(`../src/server.js?test=${Date.now()}`);
+const { dailyBackfillDue, startServer } = await import(`../src/server.js?test=${Date.now()}`);
 const { closeDb, createUser, startRun, updateRun } = await import("../src/db.js");
 
 let server;
@@ -31,6 +31,27 @@ test.after(async () => {
 function appUrl(pathname) {
   return `http://127.0.0.1:${server.address().port}${pathname}`;
 }
+
+test("daily backfill schedule is fixed to 4 AM Eastern time", () => {
+  const settings = {
+    enabled: true,
+    timeLocal: "04:00",
+    timeZone: "America/New_York",
+    lastStartedAt: "",
+  };
+
+  assert.equal(dailyBackfillDue(settings, new Date("2026-01-02T08:59:00.000Z")), false);
+  assert.equal(dailyBackfillDue(settings, new Date("2026-01-02T09:00:00.000Z")), true);
+  assert.equal(dailyBackfillDue(settings, new Date("2026-08-02T08:00:00.000Z")), true);
+  assert.equal(dailyBackfillDue(settings, new Date("2026-08-02T09:00:00.000Z")), false);
+  assert.equal(
+    dailyBackfillDue({
+      ...settings,
+      lastStartedAt: "2026-08-02T08:00:10.000Z",
+    }, new Date("2026-08-02T08:00:45.000Z")),
+    false,
+  );
+});
 
 test("archive and diagnostic routes require authentication after bootstrap", async () => {
   const channelResponse = await fetch(appUrl("/api/channels"), {
