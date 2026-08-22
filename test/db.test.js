@@ -15,6 +15,9 @@ const {
   deleteStaleCommentsForVideo,
   getBackfillSettings,
   getDb,
+  insertMatch,
+  listMatches,
+  listRuns,
   listWatchChannels,
   listVideoCommentCandidatesForChannel,
   markVideoCommentUnavailable,
@@ -23,7 +26,9 @@ const {
   searchCommentsAsync,
   searchMatchSet,
   searchMatchSetAsync,
+  startRun,
   updateBackfillSettings,
+  updateRun,
   upsertChannel,
   upsertComment,
   upsertVideo,
@@ -324,4 +329,49 @@ test("term sets persist regex mode and use it when showing cached results", asyn
 
   assert.equal(termSet.regex_mode, true);
   assert.equal(results[0].comment_id, "regex-set-comment");
+});
+
+test("saved match results and runs are scoped to their user", () => {
+  seedVideo("private-match-video");
+  upsertComment({
+    id: "private-match-comment",
+    videoId: "private-match-video",
+    channelId: CHANNEL_ID,
+    text: "private match visibility",
+  });
+  const owner = createUser("private-owner", "review-password");
+  const other = createUser("private-other", "review-password");
+  const publicRunId = startRun({
+    terms: ["public-legacy-term"],
+    channelInputs: ["@test"],
+    maxVideosPerChannel: 1,
+    maxCommentsPerVideo: 1,
+  });
+  const ownerRunId = startRun({
+    terms: ["owner-private-term"],
+    channelInputs: ["@test"],
+    maxVideosPerChannel: 1,
+    maxCommentsPerVideo: 1,
+    userId: owner.id,
+  });
+  const otherRunId = startRun({
+    terms: ["other-private-term"],
+    channelInputs: ["@test"],
+    maxVideosPerChannel: 1,
+    maxCommentsPerVideo: 1,
+    userId: other.id,
+  });
+
+  updateRun(publicRunId, { status: "complete", completedAt: new Date().toISOString() });
+  updateRun(ownerRunId, { status: "complete", completedAt: new Date().toISOString() });
+  updateRun(otherRunId, { status: "complete", completedAt: new Date().toISOString() });
+  insertMatch(publicRunId, "private-match-comment", "public-legacy-term", "private match visibility");
+  insertMatch(ownerRunId, "private-match-comment", "owner-private-term", "private match visibility");
+  insertMatch(otherRunId, "private-match-comment", "other-private-term", "private match visibility");
+
+  const ownerTerms = listMatches({ userId: owner.id, limit: 0 }).map((match) => match.term);
+  const ownerRunIds = listRuns(50, { userId: owner.id }).map((run) => run.id);
+
+  assert.deepEqual(ownerTerms, ["owner-private-term"]);
+  assert.deepEqual(ownerRunIds, [ownerRunId]);
 });

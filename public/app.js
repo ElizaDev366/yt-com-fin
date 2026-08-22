@@ -165,8 +165,7 @@ function renderOptionalTerms(terms) {
           });
           await refreshTermSets();
         } else {
-          await fetchJson(`/api/terms?term=${encodeURIComponent(value)}`, { method: "DELETE" });
-          await refreshAll();
+          setStatus("Sign in to remove saved matches.");
         }
       }),
     );
@@ -191,6 +190,7 @@ function renderAuth() {
   $("#user-panel").hidden = !currentUser;
   $("#term-set-controls").hidden = !currentUser;
   $("#backfill-section").hidden = !currentUser;
+  $("#saved-matches-section").hidden = !currentUser;
   $("#register-button").hidden = !localAuthEnabled || !registrationAllowed;
   $("#app-layout").hidden = hasUsers && !currentUser;
   const providerIds = new Set(ssoProviders.map((provider) => provider.id));
@@ -211,7 +211,12 @@ function setActiveTermSet(setId) {
 function syncTermSetForm() {
   const set = activeTermSet();
   $("#term-set-controls").hidden = !currentUser;
-  if (!set) return;
+  if (!set) {
+    $("#term-set-name").value = "";
+    $("#term-text").value = "";
+    renderOptionalTerms([]);
+    return;
+  }
   $("#term-set-name").value = set.name || "";
   $("#term-set-mode").value = set.match_mode || "any";
   $("#scan-regex").checked = Boolean(set.regex_mode);
@@ -256,7 +261,10 @@ function showAuthCallbackError() {
 }
 
 async function refreshTermSets() {
-  if (!currentUser) return refreshTerms();
+  if (!currentUser) {
+    renderOptionalTerms([]);
+    return undefined;
+  }
   const payload = await fetchJson("/api/term-sets");
   termSets = payload.termSets || [];
   if (!activeTermSet() && termSets.length) setActiveTermSet(termSets[0].id);
@@ -524,13 +532,8 @@ async function refreshTerms() {
     renderOptionalTerms(set?.terms || []);
     return;
   }
-  const payload = await fetchJson("/api/terms");
-  const terms = payload.terms || [];
-  renderOptionalTerms(terms);
-  const textarea = $("#term-text");
-  if (!textarea.value.trim() && terms.length) {
-    textarea.value = terms.map((term) => term.term).join("\n");
-  }
+  $("#term-text").value = "";
+  renderOptionalTerms([]);
 }
 
 function renderResults(results, title = "Recent Matches", highlightTerms = []) {
@@ -760,25 +763,19 @@ $("#channel-form").addEventListener("submit", async (event) => {
 $("#term-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const term = new FormData(event.currentTarget).get("term");
-  if (currentUser) {
-    const set = activeTermSet();
-    if (!set) return;
-    await fetchJson(`/api/term-sets/${encodeURIComponent(set.id)}/terms`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ term }),
-    });
-    event.currentTarget.reset();
-    await refreshTermSets();
+  if (!currentUser) {
+    setStatus("Sign in to save matches.");
     return;
   }
-  await fetchJson("/api/terms", {
+  const set = activeTermSet();
+  if (!set) return;
+  await fetchJson(`/api/term-sets/${encodeURIComponent(set.id)}/terms`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ term }),
   });
   event.currentTarget.reset();
-  await refreshAll();
+  await refreshTermSets();
 });
 
 $("#auth-form").addEventListener("submit", async (event) => {

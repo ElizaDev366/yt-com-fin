@@ -68,7 +68,9 @@ test("Google-only auth mode disables local auth and hides other providers", asyn
 test("backfill controls require an authenticated user even before bootstrap", async () => {
   const backfillResponse = await fetch(appUrl("/api/backfill"));
   const runResponse = await fetch(appUrl("/api/backfill/run"), { method: "POST" });
+  const termsResponse = await fetch(appUrl("/api/terms"));
 
   assert.equal(backfillResponse.status, 401);
   assert.equal(runResponse.status, 401);
+  assert.equal(termsResponse.status, 401);
 });

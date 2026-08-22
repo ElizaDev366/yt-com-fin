@@ -23,7 +23,6 @@ import {
   deleteSession,
   deleteTermSet,
   deleteTermSetTerm,
-  deleteWatchTerm,
   ensureDefaultTermSet,
   findOrCreateOAuthUser,
   getBackfillSettings,
@@ -33,12 +32,10 @@ import {
   listRuns,
   listTermSets,
   listWatchChannels,
-  listWatchTerms,
   markInterruptedRuns,
   quotaEstimate,
   saveWatchChannel,
   saveTermSetTerm,
-  saveWatchTerm,
   searchCommentsAsync,
   searchMatchSetAsync,
   stats,
@@ -949,39 +946,26 @@ async function route(request, response) {
   }
 
   if (requestUrl.pathname === "/api/terms" && request.method === "GET") {
-    requireControlUser(request);
-    if (user) {
-      const setId = requestUrl.searchParams.get("set_id") || ensureDefaultTermSet(user.id).id;
-      const termSet = getTermSet(user.id, setId) || ensureDefaultTermSet(user.id);
-      sendJson(response, 200, { terms: termSet.terms, termSet });
-      return;
-    }
-    sendJson(response, 200, { terms: listWatchTerms() });
+    const requiredUser = requireUser(request);
+    const setId = requestUrl.searchParams.get("set_id") || ensureDefaultTermSet(requiredUser.id).id;
+    const termSet = getTermSet(requiredUser.id, setId) || ensureDefaultTermSet(requiredUser.id);
+    sendJson(response, 200, { terms: termSet.terms, termSet });
     return;
   }
 
   if (requestUrl.pathname === "/api/terms" && request.method === "POST") {
-    requireControlUser(request);
+    const requiredUser = requireUser(request);
     const body = await readJson(request);
     const terms = unique([...parseLines(body.term), ...parseLines(body.termText), ...asArray(body.terms)]);
-    if (user) {
-      const setId = body.setId || ensureDefaultTermSet(user.id).id;
-      sendJson(response, 201, { terms: terms.map((term) => saveTermSetTerm(user.id, setId, term)) });
-      return;
-    }
-    sendJson(response, 201, { terms: terms.map((term) => saveWatchTerm(term)) });
+    const setId = body.setId || ensureDefaultTermSet(requiredUser.id).id;
+    sendJson(response, 201, { terms: terms.map((term) => saveTermSetTerm(requiredUser.id, setId, term)) });
     return;
   }
 
   if (requestUrl.pathname === "/api/terms" && request.method === "DELETE") {
-    requireControlUser(request);
-    if (user) {
-      const setId = requestUrl.searchParams.get("set_id") || ensureDefaultTermSet(user.id).id;
-      deleteTermSetTerm(user.id, setId, requestUrl.searchParams.get("term") || "");
-      sendJson(response, 200, { ok: true });
-      return;
-    }
-    deleteWatchTerm(requestUrl.searchParams.get("term") || "");
+    const requiredUser = requireUser(request);
+    const setId = requestUrl.searchParams.get("set_id") || ensureDefaultTermSet(requiredUser.id).id;
+    deleteTermSetTerm(requiredUser.id, setId, requestUrl.searchParams.get("term") || "");
     sendJson(response, 200, { ok: true });
     return;
   }

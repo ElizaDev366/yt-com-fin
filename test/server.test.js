@@ -32,6 +32,16 @@ function appUrl(pathname) {
   return `http://127.0.0.1:${server.address().port}${pathname}`;
 }
 
+async function loginCookie(username, password = "review-password") {
+  const response = await fetch(appUrl("/api/auth/login"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  assert.equal(response.status, 200);
+  return response.headers.get("set-cookie").split(";", 1)[0];
+}
+
 test("daily backfill schedule is fixed to 4 AM Eastern time", () => {
   const settings = {
     enabled: true,
@@ -98,6 +108,42 @@ test("later public account registration is disabled by default", async () => {
   });
 
   assert.equal(response.status, 403);
+});
+
+test("saved match terms are private per authenticated user", async () => {
+  const ownerCookie = await loginCookie("server-review");
+  createUser("private-review", "review-password");
+  const otherCookie = await loginCookie("private-review");
+  const term = "private saved match";
+
+  const anonymousResponse = await fetch(appUrl("/api/terms"));
+  const saveResponse = await fetch(appUrl("/api/terms"), {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie: ownerCookie },
+    body: JSON.stringify({ term }),
+  });
+  const ownerResponse = await fetch(appUrl("/api/terms"), { headers: { cookie: ownerCookie } });
+  const otherResponse = await fetch(appUrl("/api/terms"), { headers: { cookie: otherCookie } });
+  const otherDeleteResponse = await fetch(appUrl(`/api/terms?term=${encodeURIComponent(term)}`), {
+    method: "DELETE",
+    headers: { cookie: otherCookie },
+  });
+  const ownerAfterOtherDeleteResponse = await fetch(appUrl("/api/terms"), { headers: { cookie: ownerCookie } });
+
+  assert.equal(anonymousResponse.status, 401);
+  assert.equal(saveResponse.status, 201);
+  assert.equal(ownerResponse.status, 200);
+  assert.equal(otherResponse.status, 200);
+  assert.equal(otherDeleteResponse.status, 200);
+  assert.equal(ownerAfterOtherDeleteResponse.status, 200);
+
+  const ownerTerms = await ownerResponse.json();
+  const otherTerms = await otherResponse.json();
+  const ownerAfterOtherDeleteTerms = await ownerAfterOtherDeleteResponse.json();
+
+  assert.ok(ownerTerms.terms.some((row) => row.term === term));
+  assert.ok(!otherTerms.terms.some((row) => row.term === term));
+  assert.ok(ownerAfterOtherDeleteTerms.terms.some((row) => row.term === term));
 });
 
 test("unsafe regex searches are rejected without blocking the server", async () => {

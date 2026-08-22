@@ -48,8 +48,8 @@ Useful local settings:
 - `YT_COMMENT_SEARCH_REGEX_TIMEOUT_MS`: hard execution limit for isolated
   local regex searches. Defaults to `5000` and is capped at 30 seconds.
 
-Create an account in the web UI to keep your match sets separate from other
-users. Each match set has its own terms and logic mode:
+Create an account in the web UI to keep your saved matches and match sets
+private to your login. Each match set has its own terms and logic mode:
 
 - `Any term`: record/show items matching at least one term.
 - `All terms`: record/show items only when all terms are present.

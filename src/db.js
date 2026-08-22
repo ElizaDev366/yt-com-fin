@@ -1738,7 +1738,7 @@ export function listMatches({ runId = "", term = "", limit = 100, uniqueComments
   const params = [];
 
   if (userId) {
-    conditions.push("(sr.user_id = ? OR sr.user_id IS NULL)");
+    conditions.push("sr.user_id = ?");
     params.push(userId);
   }
 
@@ -1803,7 +1803,7 @@ export function listMatches({ runId = "", term = "", limit = 100, uniqueComments
 }
 
 export function listRuns(limit = 20, { userId = "" } = {}) {
-  const whereClause = userId ? "WHERE user_id = ? OR user_id IS NULL" : "";
+  const whereClause = userId ? "WHERE user_id = ?" : "";
   const params = userId ? [userId] : [];
   return db
     .prepare(`SELECT * FROM search_runs ${whereClause} ORDER BY started_at DESC LIMIT ?`)
