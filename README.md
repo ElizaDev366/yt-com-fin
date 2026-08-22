@@ -115,9 +115,9 @@ npm run search -- --sort likes_desc "certificate signing request"
 npm run search -- --regex "upload\\s+csr|certificate.*request"
 ```
 
-The web UI can sort local search results by relevance, newest, oldest, most
-likes, or most video views. Video view counts are stored when future sync and
-backfill runs refresh YouTube video statistics.
+The web UI defaults local search results to newest first, and can also sort by
+relevance, oldest, most likes, or most video views. Video view counts are stored
+when future sync and backfill runs refresh YouTube video statistics.
 
 ## Channel Inputs
 

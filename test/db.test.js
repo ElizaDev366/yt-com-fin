@@ -272,6 +272,8 @@ test("search comments can sort by date, likes, and video views", async () => {
     publishedAt: "2026-01-02T01:00:00.000Z",
   });
 
+  assert.equal(searchComments("sortingneedle")[0].comment_id, "sort-comment-new");
+  assert.equal((await searchCommentsAsync("sortingneedle"))[0].comment_id, "sort-comment-new");
   assert.equal(searchComments("sortingneedle", { sort: "date_desc" })[0].comment_id, "sort-comment-new");
   assert.equal(searchComments("sortingneedle", { sort: "date_asc" })[0].comment_id, "sort-comment-old-liked");
   assert.equal(searchComments("sortingneedle", { sort: "likes_desc" })[0].comment_id, "sort-comment-old-liked");

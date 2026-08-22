@@ -3,11 +3,11 @@ import { parentPort, workerData } from "node:worker_threads";
 
 import { assertSafeRegexPattern } from "./query.js";
 
-function normalizedSort(value = "relevance") {
+function normalizedSort(value = "date_desc") {
   const sort = String(value || "").trim().toLowerCase().replaceAll("-", "_");
   return ["relevance", "date_desc", "date_asc", "likes_desc", "views_desc"].includes(sort)
     ? sort
-    : "relevance";
+    : "date_desc";
 }
 
 function dateValue(row) {

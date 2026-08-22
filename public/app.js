@@ -731,7 +731,7 @@ $("#search-form").addEventListener("submit", async (event) => {
   const query = $("#search-query").value.trim();
   if (!query) return;
   try {
-    const sort = $("#search-sort").value || "relevance";
+    const sort = $("#search-sort").value || "date_desc";
     const payload = await fetchJson(
       `/api/search?q=${encodeURIComponent(query)}&regex_mode=${$("#search-regex").checked}&sort=${encodeURIComponent(sort)}&limit=100`,
     );

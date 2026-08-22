@@ -184,7 +184,7 @@ async function main() {
     const results = await searchCommentsAsync(query, {
       regexMode: Boolean(flags.regex),
       limit: Number(flags.limit || 50),
-      sort: flags.sort || "relevance",
+      sort: flags.sort || "date_desc",
     });
     printResults(results);
     return;

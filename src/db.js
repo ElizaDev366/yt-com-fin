@@ -1458,12 +1458,12 @@ function rowToResult(row, terms = []) {
   };
 }
 
-export function normalizeSearchSort(sort = "relevance") {
+export function normalizeSearchSort(sort = "date_desc") {
   const cleanSort = String(sort || "").trim().toLowerCase().replaceAll("-", "_");
   if (["relevance", "date_desc", "date_asc", "likes_desc", "views_desc"].includes(cleanSort)) {
     return cleanSort;
   }
-  return "relevance";
+  return "date_desc";
 }
 
 function videoTitleOrder(sort) {
@@ -1587,7 +1587,7 @@ function runRegexSearchWorker(payload) {
   });
 }
 
-function videoTitleResults(query, { limit = 100, sort = "relevance" } = {}) {
+function videoTitleResults(query, { limit = 100, sort = "date_desc" } = {}) {
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];
   const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
@@ -1611,7 +1611,7 @@ function videoTitleResults(query, { limit = 100, sort = "relevance" } = {}) {
   return rows.map((row) => rowToResult(row, tokens));
 }
 
-export function searchComments(query, { regexMode = false, limit = 100, sort = "relevance" } = {}) {
+export function searchComments(query, { regexMode = false, limit = 100, sort = "date_desc" } = {}) {
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];
   if (regexMode) {
@@ -1638,7 +1638,7 @@ export function searchComments(query, { regexMode = false, limit = 100, sort = "
     .slice(0, cappedLimit);
 }
 
-export async function searchCommentsAsync(query, { regexMode = false, limit = 100, sort = "relevance" } = {}) {
+export async function searchCommentsAsync(query, { regexMode = false, limit = 100, sort = "date_desc" } = {}) {
   if (!regexMode) return searchComments(query, { regexMode: false, limit, sort });
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];

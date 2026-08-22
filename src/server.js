@@ -1017,7 +1017,7 @@ async function route(request, response) {
       results: await searchCommentsAsync(requestUrl.searchParams.get("q") || "", {
         regexMode: requestUrl.searchParams.get("regex_mode") === "true",
         limit: Number(requestUrl.searchParams.get("limit") || 100),
-        sort: requestUrl.searchParams.get("sort") || "relevance",
+        sort: requestUrl.searchParams.get("sort") || "date_desc",
       }),
     });
     return;
