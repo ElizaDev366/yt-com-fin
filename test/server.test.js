@@ -12,7 +12,15 @@ process.env.PUBLIC_REGISTRATION_ENABLED = "false";
 process.env.YOUTUBE_DAILY_QUOTA_UNITS = "100";
 
 const { dailyBackfillDue, startServer } = await import(`../src/server.js?test=${Date.now()}`);
-const { closeDb, createUser, startRun, updateRun } = await import("../src/db.js");
+const {
+  closeDb,
+  createUser,
+  startRun,
+  updateRun,
+  upsertChannel,
+  upsertComment,
+  upsertVideo,
+} = await import("../src/db.js");
 
 let server;
 
@@ -144,6 +152,108 @@ test("saved match terms are private per authenticated user", async () => {
   assert.ok(ownerTerms.terms.some((row) => row.term === term));
   assert.ok(!otherTerms.terms.some((row) => row.term === term));
   assert.ok(ownerAfterOtherDeleteTerms.terms.some((row) => row.term === term));
+});
+
+test("search result feedback is private to the user and query", async () => {
+  upsertChannel({
+    id: "UCfeedback_channel",
+    input: "@feedback",
+    title: "Feedback Channel",
+  });
+  upsertVideo({
+    id: "feedback-video",
+    channelId: "UCfeedback_channel",
+    title: "Feedback Video",
+    publishedAt: "2026-01-04T00:00:00.000Z",
+  });
+  upsertComment({
+    id: "feedback-comment",
+    videoId: "feedback-video",
+    channelId: "UCfeedback_channel",
+    author: "Commenter",
+    text: "thinking out of the box",
+    publishedAt: "2026-01-04T01:00:00.000Z",
+  });
+
+  const ownerCookie = await loginCookie("server-review");
+  createUser("feedback-review", "review-password");
+  const otherCookie = await loginCookie("feedback-review");
+  const searchPath = "/api/search?q=box&limit=10";
+
+  const initialResponse = await fetch(appUrl(searchPath), { headers: { cookie: ownerCookie } });
+  const initial = await initialResponse.json();
+  const target = initial.results.find((result) => result.comment_id === "feedback-comment");
+  assert.equal(initialResponse.status, 200);
+  assert.ok(target);
+  assert.equal(target.search_feedback, undefined);
+
+  const markResponse = await fetch(appUrl("/api/search-feedback"), {
+    method: "PUT",
+    headers: { "content-type": "application/json", cookie: ownerCookie },
+    body: JSON.stringify({
+      query: "box",
+      matchScope: "comment",
+      commentId: "feedback-comment",
+      videoId: "feedback-video",
+      feedback: "unrelated",
+    }),
+  });
+  assert.equal(markResponse.status, 200);
+
+  const ownerResponse = await fetch(appUrl(searchPath), { headers: { cookie: ownerCookie } });
+  const otherResponse = await fetch(appUrl(searchPath), { headers: { cookie: otherCookie } });
+  const differentQueryResponse = await fetch(appUrl("/api/search?q=thinking&limit=10"), {
+    headers: { cookie: ownerCookie },
+  });
+  const owner = await ownerResponse.json();
+  const other = await otherResponse.json();
+  const differentQuery = await differentQueryResponse.json();
+
+  assert.equal(
+    owner.results.find((result) => result.comment_id === "feedback-comment").search_feedback,
+    "unrelated",
+  );
+  assert.equal(
+    other.results.find((result) => result.comment_id === "feedback-comment").search_feedback,
+    undefined,
+  );
+  assert.equal(
+    differentQuery.results.find((result) => result.comment_id === "feedback-comment").search_feedback,
+    undefined,
+  );
+
+  const updateResponse = await fetch(appUrl("/api/search-feedback"), {
+    method: "PUT",
+    headers: { "content-type": "application/json", cookie: ownerCookie },
+    body: JSON.stringify({
+      query: "box",
+      matchScope: "comment",
+      commentId: "feedback-comment",
+      videoId: "feedback-video",
+      feedback: "related",
+    }),
+  });
+  assert.equal(updateResponse.status, 200);
+
+  const relatedResponse = await fetch(appUrl(searchPath), { headers: { cookie: ownerCookie } });
+  const related = await relatedResponse.json();
+  assert.equal(
+    related.results.find((result) => result.comment_id === "feedback-comment").search_feedback,
+    "related",
+  );
+
+  const clearResponse = await fetch(
+    appUrl("/api/search-feedback?q=box&match_scope=comment&comment_id=feedback-comment&video_id=feedback-video"),
+    { method: "DELETE", headers: { cookie: ownerCookie } },
+  );
+  assert.equal(clearResponse.status, 200);
+
+  const clearedResponse = await fetch(appUrl(searchPath), { headers: { cookie: ownerCookie } });
+  const cleared = await clearedResponse.json();
+  assert.equal(
+    cleared.results.find((result) => result.comment_id === "feedback-comment").search_feedback,
+    undefined,
+  );
 });
 
 test("unsafe regex searches are rejected without blocking the server", async () => {

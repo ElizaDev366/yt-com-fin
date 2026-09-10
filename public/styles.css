@@ -604,6 +604,63 @@ small {
   padding: 13px;
 }
 
+.result[data-feedback="related"],
+.match-line[data-feedback="related"] {
+  border-color: #86d2be;
+  background: #f4fffb;
+}
+
+.result[data-feedback="unrelated"],
+.match-line[data-feedback="unrelated"] {
+  border-color: #e7b9b9;
+  background: #fff7f7;
+}
+
+.result-feedback {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.feedback-state {
+  background: #ede9dd;
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 800;
+  padding: 4px 8px;
+}
+
+.feedback-state[data-feedback="related"] {
+  background: #dff3ed;
+  color: #075e54;
+}
+
+.feedback-state[data-feedback="unrelated"] {
+  background: #fae8e8;
+  color: var(--bad);
+}
+
+.feedback-button {
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 0.78rem;
+  min-height: 30px;
+  padding: 0 10px;
+}
+
+.feedback-button:hover {
+  background: #f3f0e8;
+}
+
+.feedback-button[data-active="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+
 .match-details {
   border-top: 1px solid var(--line);
   margin-top: 4px;

@@ -118,6 +118,9 @@ npm run search -- --regex "upload\\s+csr|certificate.*request"
 The web UI defaults local search results to newest first, and can also sort by
 relevance, oldest, most likes, or most video views. Video view counts are stored
 when future sync and backfill runs refresh YouTube video statistics.
+When signed in, you can mark search results as **Related** or **Unrelated** for
+the current query; those labels are private to your account and that exact
+search.
 
 ## Channel Inputs
 

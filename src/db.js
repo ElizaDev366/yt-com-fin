@@ -193,6 +193,21 @@ export function initDb() {
       PRIMARY KEY (term_set_id, term)
     );
 
+    CREATE TABLE IF NOT EXISTS search_result_feedback (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      search_query TEXT NOT NULL,
+      match_scope TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      feedback TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, search_query, match_scope, target_id),
+      CHECK (match_scope IN ('comment', 'title')),
+      CHECK (feedback IN ('related', 'unrelated'))
+    );
+    CREATE INDEX IF NOT EXISTS search_result_feedback_user_query
+      ON search_result_feedback(user_id, search_query);
+
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
@@ -1456,6 +1471,105 @@ function rowToResult(row, terms = []) {
     run_id: row.run_id || "",
     match_scope: matchScope,
   };
+}
+
+function normalizeFeedbackSearchQuery(query) {
+  const cleanQuery = String(query || "").trim().replace(/\s+/g, " ").toLowerCase();
+  if (!cleanQuery) {
+    throw Object.assign(new Error("Search query is required."), { statusCode: 400 });
+  }
+  if (cleanQuery.length > 500) {
+    throw Object.assign(new Error("Search query is too long."), { statusCode: 400 });
+  }
+  return cleanQuery;
+}
+
+function normalizeResultFeedback(feedback) {
+  const cleanFeedback = String(feedback || "").trim().toLowerCase();
+  if (cleanFeedback !== "related" && cleanFeedback !== "unrelated") {
+    throw Object.assign(new Error("Feedback must be related or unrelated."), { statusCode: 400 });
+  }
+  return cleanFeedback;
+}
+
+function normalizeFeedbackTarget(target = {}) {
+  const matchScope = String(target.matchScope || target.match_scope || "").trim() === "title"
+    ? "title"
+    : "comment";
+  const targetId = matchScope === "title"
+    ? String(target.videoId || target.video_id || target.targetId || target.target_id || "").trim()
+    : String(target.commentId || target.comment_id || target.targetId || target.target_id || "").trim();
+  if (!targetId) {
+    throw Object.assign(new Error("Feedback target is required."), { statusCode: 400 });
+  }
+  return { matchScope, targetId };
+}
+
+function feedbackKey(matchScope, targetId) {
+  return `${matchScope}:${targetId}`;
+}
+
+function resultFeedbackTarget(result = {}) {
+  const matchScope = result.match_scope === "title" ? "title" : "comment";
+  const targetId = matchScope === "title" ? result.video_id : result.comment_id;
+  if (!targetId) return null;
+  return { matchScope, targetId };
+}
+
+export function setSearchResultFeedback(userId, input = {}) {
+  const cleanUserId = String(userId || "").trim();
+  if (!cleanUserId) throw Object.assign(new Error("Sign in first."), { statusCode: 401 });
+  const searchQuery = normalizeFeedbackSearchQuery(input.query || input.searchQuery || input.search_query);
+  const { matchScope, targetId } = normalizeFeedbackTarget(input);
+  const feedback = normalizeResultFeedback(input.feedback);
+  const timestamp = nowIso();
+  db.prepare(`
+    INSERT INTO search_result_feedback (
+      user_id, search_query, match_scope, target_id, feedback, created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id, search_query, match_scope, target_id) DO UPDATE SET
+      feedback = excluded.feedback,
+      updated_at = excluded.updated_at
+  `).run(cleanUserId, searchQuery, matchScope, targetId, feedback, timestamp, timestamp);
+  return db.prepare(`
+    SELECT search_query, match_scope, target_id, feedback, created_at, updated_at
+    FROM search_result_feedback
+    WHERE user_id = ? AND search_query = ? AND match_scope = ? AND target_id = ?
+  `).get(cleanUserId, searchQuery, matchScope, targetId);
+}
+
+export function deleteSearchResultFeedback(userId, input = {}) {
+  const cleanUserId = String(userId || "").trim();
+  if (!cleanUserId) throw Object.assign(new Error("Sign in first."), { statusCode: 401 });
+  const searchQuery = normalizeFeedbackSearchQuery(input.query || input.searchQuery || input.search_query);
+  const { matchScope, targetId } = normalizeFeedbackTarget(input);
+  db.prepare(`
+    DELETE FROM search_result_feedback
+    WHERE user_id = ? AND search_query = ? AND match_scope = ? AND target_id = ?
+  `).run(cleanUserId, searchQuery, matchScope, targetId);
+  return { ok: true };
+}
+
+export function applySearchResultFeedback(results = [], { userId = "", query = "" } = {}) {
+  const cleanUserId = String(userId || "").trim();
+  if (!cleanUserId || !query || !results.length) return results;
+  const searchQuery = normalizeFeedbackSearchQuery(query);
+  const rows = db.prepare(`
+    SELECT match_scope, target_id, feedback
+    FROM search_result_feedback
+    WHERE user_id = ? AND search_query = ?
+  `).all(cleanUserId, searchQuery);
+  if (!rows.length) return results;
+  const feedbackByTarget = new Map(rows.map((row) => [
+    feedbackKey(row.match_scope, row.target_id),
+    row.feedback,
+  ]));
+  return results.map((result) => {
+    const target = resultFeedbackTarget(result);
+    const feedback = target ? feedbackByTarget.get(feedbackKey(target.matchScope, target.targetId)) || "" : "";
+    return feedback ? { ...result, search_feedback: feedback } : result;
+  });
 }
 
 export function normalizeSearchSort(sort = "date_desc") {

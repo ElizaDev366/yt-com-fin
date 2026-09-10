@@ -16,11 +16,13 @@ import {
 } from "./config.js";
 import {
   authenticateUser,
+  applySearchResultFeedback,
   createSession,
   createTermSet,
   createUser,
   deleteWatchChannel,
   deleteSession,
+  deleteSearchResultFeedback,
   deleteTermSet,
   deleteTermSetTerm,
   ensureDefaultTermSet,
@@ -36,6 +38,7 @@ import {
   quotaEstimate,
   saveWatchChannel,
   saveTermSetTerm,
+  setSearchResultFeedback,
   searchCommentsAsync,
   searchMatchSetAsync,
   stats,
@@ -999,27 +1002,57 @@ async function route(request, response) {
 
   if (requestUrl.pathname === "/api/matches" && request.method === "GET") {
     const requiredUser = requireControlUser(request);
+    const term = requestUrl.searchParams.get("term") || "";
+    const matches = listMatches({
+      runId: requestUrl.searchParams.get("run_id") || "",
+      term,
+      limit: Number(requestUrl.searchParams.get("limit") || 100),
+      uniqueComments: requestUrl.searchParams.get("unique") === "true",
+      userId: requiredUser?.id || "",
+    });
     sendJson(response, 200, {
-      matches: listMatches({
-        runId: requestUrl.searchParams.get("run_id") || "",
-        term: requestUrl.searchParams.get("term") || "",
-        limit: Number(requestUrl.searchParams.get("limit") || 100),
-        uniqueComments: requestUrl.searchParams.get("unique") === "true",
-        userId: requiredUser?.id || "",
-      }),
+      matches: term && requiredUser
+        ? applySearchResultFeedback(matches, { userId: requiredUser.id, query: term })
+        : matches,
     });
     return;
   }
 
   if (requestUrl.pathname === "/api/search" && request.method === "GET") {
-    requireControlUser(request);
-    sendJson(response, 200, {
-      results: await searchCommentsAsync(requestUrl.searchParams.get("q") || "", {
-        regexMode: requestUrl.searchParams.get("regex_mode") === "true",
-        limit: Number(requestUrl.searchParams.get("limit") || 100),
-        sort: requestUrl.searchParams.get("sort") || "date_desc",
-      }),
+    const requiredUser = requireControlUser(request);
+    const query = requestUrl.searchParams.get("q") || "";
+    const results = await searchCommentsAsync(query, {
+      regexMode: requestUrl.searchParams.get("regex_mode") === "true",
+      limit: Number(requestUrl.searchParams.get("limit") || 100),
+      sort: requestUrl.searchParams.get("sort") || "date_desc",
     });
+    sendJson(response, 200, {
+      results: requiredUser
+        ? applySearchResultFeedback(results, { userId: requiredUser.id, query })
+        : results,
+    });
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/search-feedback" && request.method === "PUT") {
+    const requiredUser = requireUser(request);
+    const body = await readJson(request);
+    sendJson(response, 200, {
+      feedback: setSearchResultFeedback(requiredUser.id, body),
+    });
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/search-feedback" && request.method === "DELETE") {
+    const requiredUser = requireUser(request);
+    deleteSearchResultFeedback(requiredUser.id, {
+      query: requestUrl.searchParams.get("q") || requestUrl.searchParams.get("query") || "",
+      matchScope: requestUrl.searchParams.get("match_scope") || requestUrl.searchParams.get("matchScope") || "",
+      commentId: requestUrl.searchParams.get("comment_id") || requestUrl.searchParams.get("commentId") || "",
+      videoId: requestUrl.searchParams.get("video_id") || requestUrl.searchParams.get("videoId") || "",
+      targetId: requestUrl.searchParams.get("target_id") || requestUrl.searchParams.get("targetId") || "",
+    });
+    sendJson(response, 200, { ok: true });
     return;
   }
 

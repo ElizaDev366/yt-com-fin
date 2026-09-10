@@ -458,7 +458,107 @@ function resultByline(result, base) {
   return metrics.length ? `${base} · ${metrics.join(" · ")}` : base;
 }
 
-function appendMatchLine(container, result, highlightTerms = []) {
+function feedbackValue(result) {
+  const value = String(result.search_feedback || "").trim().toLowerCase();
+  return value === "related" || value === "unrelated" ? value : "";
+}
+
+function feedbackLabel(value) {
+  if (value === "related") return "Marked related";
+  if (value === "unrelated") return "Marked unrelated";
+  return "Not marked";
+}
+
+function feedbackTarget(result) {
+  const matchScope = result.match_scope === "title" ? "title" : "comment";
+  const targetId = matchScope === "title" ? result.video_id : result.comment_id;
+  if (!targetId) return null;
+  return {
+    matchScope,
+    commentId: result.comment_id || "",
+    videoId: result.video_id || "",
+  };
+}
+
+function applyFeedbackState(container, result) {
+  const value = feedbackValue(result);
+  container.dataset.feedback = value;
+  const badge = container.querySelector(".feedback-state");
+  if (badge) {
+    badge.textContent = feedbackLabel(value);
+    badge.dataset.feedback = value;
+  }
+  for (const button of container.querySelectorAll(".feedback-button")) {
+    button.dataset.active = button.dataset.feedbackValue === value ? "true" : "false";
+    button.setAttribute("aria-pressed", button.dataset.active);
+  }
+}
+
+async function saveFeedback(result, feedbackQuery, feedback) {
+  const target = feedbackTarget(result);
+  if (!currentUser || !target || !feedbackQuery) return "";
+  const currentValue = feedbackValue(result);
+  if (currentValue === feedback) {
+    const params = new URLSearchParams({
+      q: feedbackQuery,
+      match_scope: target.matchScope,
+      comment_id: target.commentId,
+      video_id: target.videoId,
+    });
+    await fetchJson(`/api/search-feedback?${params.toString()}`, { method: "DELETE" });
+    return "";
+  }
+  await fetchJson("/api/search-feedback", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query: feedbackQuery,
+      matchScope: target.matchScope,
+      commentId: target.commentId,
+      videoId: target.videoId,
+      feedback,
+    }),
+  });
+  return feedback;
+}
+
+function appendFeedbackControls(container, result, feedbackQuery = "") {
+  if (!currentUser || !feedbackQuery || !feedbackTarget(result)) return;
+  const controls = document.createElement("div");
+  controls.className = "result-feedback";
+  const state = document.createElement("span");
+  state.className = "feedback-state";
+  controls.append(state);
+
+  for (const [value, label] of [["related", "Related"], ["unrelated", "Unrelated"]]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "feedback-button";
+    button.dataset.feedbackValue = value;
+    button.textContent = label;
+    button.addEventListener("click", async () => {
+      try {
+        button.disabled = true;
+        const nextFeedback = await saveFeedback(result, feedbackQuery, value);
+        result.search_feedback = nextFeedback;
+        applyFeedbackState(container, result);
+        setStatus(nextFeedback
+          ? `Marked result ${nextFeedback} for "${feedbackQuery}".`
+          : `Cleared result feedback for "${feedbackQuery}".`);
+      } catch (error) {
+        setStatus(error.message);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    controls.append(button);
+  }
+
+  container.append(controls);
+  applyFeedbackState(container, result);
+}
+
+function appendMatchLine(container, result, highlightTerms = [], feedbackQuery = "") {
   const isTitleMatch = result.match_scope === "title";
   const item = document.createElement("div");
   item.className = "match-line";
@@ -490,6 +590,7 @@ function appendMatchLine(container, result, highlightTerms = []) {
   );
 
   item.append(meta, text, byline);
+  appendFeedbackControls(item, result, feedbackQuery);
   container.append(item);
 }
 
@@ -536,7 +637,7 @@ async function refreshTerms() {
   renderOptionalTerms([]);
 }
 
-function renderResults(results, title = "Recent Matches", highlightTerms = []) {
+function renderResults(results, title = "Recent Matches", highlightTerms = [], { feedbackQuery = "" } = {}) {
   $("#results-title").textContent = title;
   const groups = groupResultsByVideo(results);
   $("#result-count").textContent = groups.length === results.length
@@ -556,6 +657,7 @@ function renderResults(results, title = "Recent Matches", highlightTerms = []) {
   for (const group of groups) {
     const result = group.first;
     const node = $("#result-template").content.cloneNode(true);
+    const article = node.querySelector(".result");
     const termNode = node.querySelector(".term");
     const isTitleMatch = result.match_scope === "title";
     termNode.replaceWith(termPill(result.term, { isTitleMatch }));
@@ -578,9 +680,9 @@ function renderResults(results, title = "Recent Matches", highlightTerms = []) {
             : `${result.channel_title || "YouTube"} · ${result.author || "Unknown author"}`,
         )
       : `${group.channelTitle} · ${formatNumber(group.results.length)} matches in this video`;
+    appendFeedbackControls(article, result, feedbackQuery);
 
     if (group.results.length > 1) {
-      const article = node.querySelector(".result");
       const details = document.createElement("details");
       details.className = "match-details";
       const remainingMatches = group.results.slice(1);
@@ -589,7 +691,7 @@ function renderResults(results, title = "Recent Matches", highlightTerms = []) {
       details.append(summary);
       const list = document.createElement("div");
       list.className = "match-lines";
-      for (const item of remainingMatches) appendMatchLine(list, item, highlightTerms);
+      for (const item of remainingMatches) appendMatchLine(list, item, highlightTerms, feedbackQuery);
       details.append(list);
       article.append(details);
     }
@@ -603,7 +705,7 @@ async function showTermMatches(term) {
   if (!cleanTerm) return;
   const payload = await fetchJson(`/api/matches?term=${encodeURIComponent(cleanTerm)}&limit=0&unique=true`);
   const matches = payload.matches || [];
-  renderResults(matches, `Matches: ${cleanTerm}`, [cleanTerm]);
+  renderResults(matches, `Matches: ${cleanTerm}`, [cleanTerm], { feedbackQuery: cleanTerm });
   setStatus(`${formatNumber(matches.length)} cached match${matches.length === 1 ? "" : "es"} for "${cleanTerm}"`);
 }
 
@@ -735,7 +837,7 @@ $("#search-form").addEventListener("submit", async (event) => {
     const payload = await fetchJson(
       `/api/search?q=${encodeURIComponent(query)}&regex_mode=${$("#search-regex").checked}&sort=${encodeURIComponent(sort)}&limit=100`,
     );
-    renderResults(payload.results || [], "Search Results", [query]);
+    renderResults(payload.results || [], "Search Results", [query], { feedbackQuery: query });
   } catch (error) {
     renderResults([], "Search Error");
     setStatus(error.message);
