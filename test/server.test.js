@@ -222,6 +222,26 @@ test("search result feedback is private to the user and query", async () => {
     undefined,
   );
 
+  const commentRelevantVideoNotResponse = await fetch(appUrl("/api/search-feedback"), {
+    method: "PUT",
+    headers: { "content-type": "application/json", cookie: ownerCookie },
+    body: JSON.stringify({
+      query: "box",
+      matchScope: "comment",
+      commentId: "feedback-comment",
+      videoId: "feedback-video",
+      feedback: "comment_relevant_video_not",
+    }),
+  });
+  assert.equal(commentRelevantVideoNotResponse.status, 200);
+
+  const commentRelevantVideoNotSearchResponse = await fetch(appUrl(searchPath), { headers: { cookie: ownerCookie } });
+  const commentRelevantVideoNotSearch = await commentRelevantVideoNotSearchResponse.json();
+  assert.equal(
+    commentRelevantVideoNotSearch.results.find((result) => result.comment_id === "feedback-comment").search_feedback,
+    "comment_relevant_video_not",
+  );
+
   const updateResponse = await fetch(appUrl("/api/search-feedback"), {
     method: "PUT",
     headers: { "content-type": "application/json", cookie: ownerCookie },

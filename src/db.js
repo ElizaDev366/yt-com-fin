@@ -203,7 +203,7 @@ export function initDb() {
       updated_at TEXT NOT NULL,
       PRIMARY KEY (user_id, search_query, match_scope, target_id),
       CHECK (match_scope IN ('comment', 'title')),
-      CHECK (feedback IN ('related', 'unrelated'))
+      CHECK (feedback IN ('related', 'unrelated', 'comment_relevant_video_not'))
     );
     CREATE INDEX IF NOT EXISTS search_result_feedback_user_query
       ON search_result_feedback(user_id, search_query);
@@ -220,6 +220,7 @@ export function initDb() {
   migrateChannels();
   migrateVideos();
   migrateTermSets();
+  migrateSearchResultFeedback();
   migrateCommentFtsRowIds();
 }
 
@@ -318,6 +319,52 @@ function migrateVideos() {
 function migrateTermSets() {
   if (!columnExists("term_sets", "regex_mode")) {
     db.exec("ALTER TABLE term_sets ADD COLUMN regex_mode INTEGER NOT NULL DEFAULT 0");
+  }
+}
+
+function migrateSearchResultFeedback() {
+  const table = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get("search_result_feedback");
+  if (!table?.sql || table.sql.includes("'comment_relevant_video_not'")) {
+    return;
+  }
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`
+      ALTER TABLE search_result_feedback RENAME TO search_result_feedback_old;
+
+      CREATE TABLE search_result_feedback (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        search_query TEXT NOT NULL,
+        match_scope TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        feedback TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, search_query, match_scope, target_id),
+        CHECK (match_scope IN ('comment', 'title')),
+        CHECK (feedback IN ('related', 'unrelated', 'comment_relevant_video_not'))
+      );
+
+      INSERT INTO search_result_feedback (
+        user_id, search_query, match_scope, target_id, feedback, created_at, updated_at
+      )
+      SELECT user_id, search_query, match_scope, target_id, feedback, created_at, updated_at
+      FROM search_result_feedback_old;
+
+      DROP TABLE search_result_feedback_old;
+
+      CREATE INDEX IF NOT EXISTS search_result_feedback_user_query
+        ON search_result_feedback(user_id, search_query);
+    `);
+    db.exec("COMMIT");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    throw error;
   }
 }
 
@@ -1486,8 +1533,11 @@ function normalizeFeedbackSearchQuery(query) {
 
 function normalizeResultFeedback(feedback) {
   const cleanFeedback = String(feedback || "").trim().toLowerCase();
-  if (cleanFeedback !== "related" && cleanFeedback !== "unrelated") {
-    throw Object.assign(new Error("Feedback must be related or unrelated."), { statusCode: 400 });
+  if (!["related", "unrelated", "comment_relevant_video_not"].includes(cleanFeedback)) {
+    throw Object.assign(
+      new Error("Feedback must be related, unrelated, or comment_relevant_video_not."),
+      { statusCode: 400 },
+    );
   }
   return cleanFeedback;
 }

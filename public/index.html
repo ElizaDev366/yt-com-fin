@@ -42,8 +42,46 @@
         </div>
       </section>
 
-      <section id="app-layout" class="layout">
-        <aside class="setup">
+      <section id="app-layout" class="layout signal-inbox">
+        <aside class="setup inbox-sidebar">
+          <section class="tool-panel review-queues">
+            <div class="panel-head">
+              <h2>Review Queues</h2>
+              <span class="pill">Inbox</span>
+            </div>
+            <div class="queue-list" aria-label="Review filters">
+              <button type="button" class="queue-item active" data-review-filter="all">
+                <span>All results</span>
+                <b id="queue-all">0</b>
+              </button>
+              <button type="button" class="queue-item" data-review-filter="unmarked">
+                <span>Needs review</span>
+                <b id="queue-unmarked">0</b>
+              </button>
+              <button type="button" class="queue-item" data-review-filter="related">
+                <span>Related</span>
+                <b id="queue-related">0</b>
+              </button>
+              <button type="button" class="queue-item" data-review-filter="comment_relevant_video_not">
+                <span>Comment-only</span>
+                <b id="queue-comment-only">0</b>
+              </button>
+              <button type="button" class="queue-item" data-review-filter="unrelated">
+                <span>Unrelated</span>
+                <b id="queue-unrelated">0</b>
+              </button>
+            </div>
+          </section>
+
+          <section id="saved-matches-section" class="tool-panel" hidden>
+            <h2>Saved Matches</h2>
+            <form id="term-form" class="inline-form">
+              <input name="term" type="text" placeholder="Word, phrase, or regex" />
+              <button type="submit">Add</button>
+            </form>
+            <ol id="term-list" class="mini-list"></ol>
+          </section>
+
           <section id="backfill-section" class="tool-panel" hidden>
             <div class="panel-head">
               <h2>Archive Sync</h2>
@@ -123,15 +161,6 @@
             </div>
             <small id="quota-window" class="muted">Local estimate from this app.</small>
           </section>
-
-          <section id="saved-matches-section" class="tool-panel" hidden>
-            <h2>Saved Matches</h2>
-            <form id="term-form" class="inline-form">
-              <input name="term" type="text" placeholder="Word, phrase, or regex" />
-              <button type="submit">Add</button>
-            </form>
-            <ol id="term-list" class="mini-list"></ol>
-          </section>
         </aside>
 
         <section class="workspace">
@@ -157,7 +186,7 @@
             </form>
           </section>
 
-          <section class="tool-panel">
+          <section class="tool-panel review-panel">
             <div class="panel-head">
               <h2 id="results-title">Recent Matches</h2>
               <span id="result-count" class="muted">0 shown</span>
@@ -165,14 +194,14 @@
             <div id="results" class="results"></div>
           </section>
 
-          <section class="tool-panel">
+          <section class="tool-panel activity-panel">
             <div class="panel-head">
               <h2>Recent Runs</h2>
             </div>
             <ol id="run-list" class="run-list"></ol>
           </section>
 
-          <section class="tool-panel">
+          <section class="tool-panel activity-panel">
             <div class="panel-head">
               <h2>Debug Logs</h2>
               <button id="refresh-logs-button" type="button" class="ghost">Refresh Logs</button>

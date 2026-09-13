@@ -14,6 +14,13 @@ let ssoProviders = [];
 let termSets = [];
 let activeTermSetId = readUiPreference(ACTIVE_TERM_SET_STORAGE_KEY);
 let lastSavedChannelText = "";
+let activeReviewFilter = "all";
+let currentResultsState = {
+  results: [],
+  title: "Recent Matches",
+  highlightTerms: [],
+  options: {},
+};
 
 function optionalBrowserStorage(callback, fallback = "") {
   if (!browserStorageEnabled) return fallback;
@@ -460,13 +467,61 @@ function resultByline(result, base) {
 
 function feedbackValue(result) {
   const value = String(result.search_feedback || "").trim().toLowerCase();
-  return value === "related" || value === "unrelated" ? value : "";
+  return ["related", "unrelated", "comment_relevant_video_not"].includes(value) ? value : "";
 }
 
 function feedbackLabel(value) {
   if (value === "related") return "Marked related";
   if (value === "unrelated") return "Marked unrelated";
+  if (value === "comment_relevant_video_not") return "Marked relevant comment, unrelated video";
   return "Not marked";
+}
+
+function reviewFilterLabel(value) {
+  if (value === "unmarked") return "Needs review";
+  if (value === "related") return "Related";
+  if (value === "unrelated") return "Unrelated";
+  if (value === "comment_relevant_video_not") return "Comment-only";
+  return "All results";
+}
+
+function resultReviewState(result) {
+  return feedbackValue(result) || "unmarked";
+}
+
+function applyReviewFilter(results = []) {
+  if (activeReviewFilter === "all") return results;
+  return results.filter((result) => resultReviewState(result) === activeReviewFilter);
+}
+
+function updateReviewQueues(results = []) {
+  const counts = {
+    all: results.length,
+    unmarked: 0,
+    related: 0,
+    comment_relevant_video_not: 0,
+    unrelated: 0,
+  };
+  for (const result of results) {
+    counts[resultReviewState(result)] += 1;
+  }
+
+  const countElements = {
+    all: $("#queue-all"),
+    unmarked: $("#queue-unmarked"),
+    related: $("#queue-related"),
+    comment_relevant_video_not: $("#queue-comment-only"),
+    unrelated: $("#queue-unrelated"),
+  };
+  for (const [key, element] of Object.entries(countElements)) {
+    if (element) element.textContent = formatNumber(counts[key] || 0);
+  }
+
+  for (const button of document.querySelectorAll("[data-review-filter]")) {
+    const isActive = button.dataset.reviewFilter === activeReviewFilter;
+    button.classList.toggle("active", isActive);
+    button.setAttribute("aria-pressed", isActive ? "true" : "false");
+  }
 }
 
 function feedbackTarget(result) {
@@ -530,7 +585,12 @@ function appendFeedbackControls(container, result, feedbackQuery = "") {
   state.className = "feedback-state";
   controls.append(state);
 
-  for (const [value, label] of [["related", "Related"], ["unrelated", "Unrelated"]]) {
+  const feedbackOptions = [
+    ["related", "Related"],
+    ["unrelated", "Unrelated"],
+    ["comment_relevant_video_not", "Relevant comment, unrelated video"],
+  ];
+  for (const [value, label] of feedbackOptions) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "feedback-button";
@@ -541,10 +601,15 @@ function appendFeedbackControls(container, result, feedbackQuery = "") {
         button.disabled = true;
         const nextFeedback = await saveFeedback(result, feedbackQuery, value);
         result.search_feedback = nextFeedback;
-        applyFeedbackState(container, result);
         setStatus(nextFeedback
-          ? `Marked result ${nextFeedback} for "${feedbackQuery}".`
+          ? `${feedbackLabel(nextFeedback)} for "${feedbackQuery}".`
           : `Cleared result feedback for "${feedbackQuery}".`);
+        renderResults(
+          currentResultsState.results,
+          currentResultsState.title,
+          currentResultsState.highlightTerms,
+          currentResultsState.options,
+        );
       } catch (error) {
         setStatus(error.message);
       } finally {
@@ -638,18 +703,30 @@ async function refreshTerms() {
 }
 
 function renderResults(results, title = "Recent Matches", highlightTerms = [], { feedbackQuery = "" } = {}) {
-  $("#results-title").textContent = title;
-  const groups = groupResultsByVideo(results);
-  $("#result-count").textContent = groups.length === results.length
-    ? `${formatNumber(results.length)} shown`
-    : `${formatNumber(groups.length)} videos · ${formatNumber(results.length)} matches`;
+  const options = { feedbackQuery };
+  currentResultsState = { results, title, highlightTerms, options };
+  updateReviewQueues(results);
+
+  const visibleResults = applyReviewFilter(results);
+  const groups = groupResultsByVideo(visibleResults);
+  $("#results-title").textContent = activeReviewFilter === "all"
+    ? title
+    : `${title} · ${reviewFilterLabel(activeReviewFilter)}`;
+  const shownText = groups.length === visibleResults.length
+    ? `${formatNumber(visibleResults.length)} shown`
+    : `${formatNumber(groups.length)} videos · ${formatNumber(visibleResults.length)} matches`;
+  $("#result-count").textContent = activeReviewFilter === "all"
+    ? shownText
+    : `${shownText} of ${formatNumber(results.length)}`;
   const container = $("#results");
   container.replaceChildren();
 
-  if (!results.length) {
+  if (!visibleResults.length) {
     const empty = document.createElement("p");
     empty.className = "empty";
-    empty.textContent = "No matches found.";
+    empty.textContent = results.length
+      ? `No ${reviewFilterLabel(activeReviewFilter).toLowerCase()} items in this result set.`
+      : "No matches found.";
     container.appendChild(empty);
     return;
   }
@@ -985,6 +1062,17 @@ $("#new-term-set-button").addEventListener("click", async () => {
 
 $("#refresh-button").addEventListener("click", () => refreshAll().catch((error) => setStatus(error.message)));
 $("#refresh-logs-button").addEventListener("click", () => refreshLogs().catch((error) => setStatus(error.message)));
+for (const button of document.querySelectorAll("[data-review-filter]")) {
+  button.addEventListener("click", () => {
+    activeReviewFilter = button.dataset.reviewFilter || "all";
+    renderResults(
+      currentResultsState.results,
+      currentResultsState.title,
+      currentResultsState.highlightTerms,
+      currentResultsState.options,
+    );
+  });
+}
 
 showAuthCallbackError();
 refreshAll().catch((error) => setStatus(error.message));
