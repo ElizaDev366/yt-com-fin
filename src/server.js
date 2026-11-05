@@ -28,6 +28,7 @@ import {
   ensureDefaultTermSet,
   findOrCreateOAuthUser,
   getBackfillSettings,
+  getIgnoredPhrases,
   getTermSet,
   getUserBySessionToken,
   listMatches,
@@ -37,6 +38,7 @@ import {
   markInterruptedRuns,
   quotaEstimate,
   saveWatchChannel,
+  saveIgnoredPhrases,
   saveTermSetTerm,
   setSearchResultFeedback,
   searchCommentsAsync,
@@ -299,6 +301,14 @@ function scanInputs(body) {
       ...asArray(body.terms),
     ]),
   };
+}
+
+function publishedAfter(requestUrl) {
+  const period = requestUrl.searchParams.get("period") || "all";
+  if (period === "all") return "";
+  const days = { week: 7, month: 30, year: 365 }[period];
+  if (!Number.isInteger(days)) throw Object.assign(new Error("Choose week, month, year, or all."), { statusCode: 400 });
+  return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
 }
 
 function numberOption(value, fallback) {
@@ -838,6 +848,7 @@ async function route(request, response) {
     sendJson(response, 200, {
       termSet,
       results: await searchMatchSetAsync({
+        publishedAfter: publishedAfter(requestUrl),
         terms: termSet.terms.map((term) => term.term),
         matchMode: termSet.match_mode,
         regexMode: termSet.regex_mode,
@@ -1004,6 +1015,7 @@ async function route(request, response) {
     const requiredUser = requireControlUser(request);
     const term = requestUrl.searchParams.get("term") || "";
     const matches = listMatches({
+      publishedAfter: publishedAfter(requestUrl),
       runId: requestUrl.searchParams.get("run_id") || "",
       term,
       limit: Number(requestUrl.searchParams.get("limit") || 100),
@@ -1022,6 +1034,7 @@ async function route(request, response) {
     const requiredUser = requireControlUser(request);
     const query = requestUrl.searchParams.get("q") || "";
     const results = await searchCommentsAsync(query, {
+      publishedAfter: publishedAfter(requestUrl),
       regexMode: requestUrl.searchParams.get("regex_mode") === "true",
       limit: Number(requestUrl.searchParams.get("limit") || 100),
       sort: requestUrl.searchParams.get("sort") || "date_desc",
@@ -1031,6 +1044,19 @@ async function route(request, response) {
         ? applySearchResultFeedback(results, { userId: requiredUser.id, query })
         : results,
     });
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/ignored-phrases" && request.method === "GET") {
+    requireControlUser(request);
+    sendJson(response, 200, { phrases: getIgnoredPhrases() });
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/ignored-phrases" && request.method === "PUT") {
+    requireControlUser(request);
+    const body = await readJson(request);
+    sendJson(response, 200, { phrases: saveIgnoredPhrases(body.phrases) });
     return;
   }
 

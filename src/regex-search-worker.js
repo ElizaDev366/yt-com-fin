@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
 
 import { assertSafeRegexPattern } from "./query.js";
+import { searchFilters } from "./search-filters.js";
 
 function normalizedSort(value = "date_desc") {
   const sort = String(value || "").trim().toLowerCase().replaceAll("-", "_");
@@ -69,9 +70,9 @@ function pushTopRow(heap, row, limit, sort) {
   }
 }
 
-function collectMatches(statement, limit, sort, matcher) {
+function collectMatches(statement, limit, sort, matcher, params = []) {
   const heap = [];
-  for (const row of statement.iterate()) {
+  for (const row of statement.iterate(...params)) {
     const match = matcher(String(row.text || ""));
     if (!match) continue;
     pushTopRow(heap, typeof match === "string" ? { ...row, term: match } : row, limit, sort);
@@ -91,6 +92,8 @@ function runRegexSearch(database, payload) {
   const cleanSort = normalizedSort(payload.sort);
   const resultSort = cleanSort === "relevance" ? "date_desc" : cleanSort;
   const [{ pattern }] = regexes([String(payload.query || "").trim()]);
+  const titleFilters = searchFilters(["v.title"], "v.published_at", payload);
+  const commentFilters = searchFilters(["c.text", "v.title"], "c.published_at", payload);
   const titleStatement = database.prepare(`
     SELECT
       'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
@@ -98,6 +101,7 @@ function runRegexSearch(database, payload) {
       v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
     FROM videos v
     JOIN channels ch ON ch.id = v.channel_id
+    WHERE ${titleFilters.sql}
   `);
   const commentStatement = database.prepare(`
     SELECT
@@ -107,11 +111,12 @@ function runRegexSearch(database, payload) {
     FROM comments c
     JOIN videos v ON v.id = c.video_id
     JOIN channels ch ON ch.id = c.channel_id
+    WHERE ${commentFilters.sql}
   `);
   return {
     sort: resultSort,
-    titleRows: collectMatches(titleStatement, limit, resultSort, (text) => pattern.test(text)),
-    commentRows: collectMatches(commentStatement, limit, resultSort, (text) => pattern.test(text)),
+    titleRows: collectMatches(titleStatement, limit, resultSort, (text) => pattern.test(text), titleFilters.params),
+    commentRows: collectMatches(commentStatement, limit, resultSort, (text) => pattern.test(text), commentFilters.params),
   };
 }
 
@@ -125,6 +130,8 @@ function runRegexMatchSet(database, payload) {
     if (matchAll ? matchedTerms.length !== matchers.length : matchedTerms.length === 0) return "";
     return matchedTerms[0];
   };
+  const titleFilters = searchFilters(["v.title"], "v.published_at", payload);
+  const commentFilters = searchFilters(["c.text", "v.title"], "c.published_at", payload);
   const titleStatement = database.prepare(`
     SELECT
       'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
@@ -132,6 +139,7 @@ function runRegexMatchSet(database, payload) {
       v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
     FROM videos v
     JOIN channels ch ON ch.id = v.channel_id
+    WHERE ${titleFilters.sql}
   `);
   const commentStatement = database.prepare(`
     SELECT
@@ -141,11 +149,12 @@ function runRegexMatchSet(database, payload) {
     FROM comments c
     JOIN videos v ON v.id = c.video_id
     JOIN channels ch ON ch.id = c.channel_id
+    WHERE ${commentFilters.sql}
   `);
   return {
     sort: "date_desc",
-    titleRows: collectMatches(titleStatement, limit, "date_desc", match),
-    commentRows: collectMatches(commentStatement, limit, "date_desc", match),
+    titleRows: collectMatches(titleStatement, limit, "date_desc", match, titleFilters.params),
+    commentRows: collectMatches(commentStatement, limit, "date_desc", match, commentFilters.params),
   };
 }
 

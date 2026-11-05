@@ -15,6 +15,7 @@
           <div>
             <h1>YT Comment Search</h1>
             <p id="status-line">Loading local index...</p>
+            <p class="last-updated" aria-live="polite">Last updated: <time id="last-updated">Checking…</time></p>
           </div>
         </div>
         <div class="status-grid" aria-live="polite">
@@ -171,6 +172,12 @@
             </div>
             <form id="search-form" class="search-row">
               <input id="search-query" name="q" type="search" placeholder="Search cached comments" required />
+              <select id="search-period" aria-label="Publication date" title="Filter by publication date: past 7, 30, or 365 days">
+                <option value="all" selected>All time</option>
+                <option value="week">Last week</option>
+                <option value="month">Last month</option>
+                <option value="year">Last year</option>
+              </select>
               <select id="search-sort" aria-label="Sort results">
                 <option value="date_desc" selected>Newest</option>
                 <option value="relevance">Relevance</option>
@@ -184,6 +191,16 @@
               </label>
               <button type="submit">Search</button>
             </form>
+            <details class="ignore-settings">
+              <summary>Ignored phrases <span id="ignored-phrase-count" class="muted">(0)</span></summary>
+              <form id="ignored-phrases-form" class="stack">
+                <label for="ignored-phrases">Global ignore list — one phrase per line</label>
+                <textarea id="ignored-phrases" rows="4" placeholder="head over heels" aria-describedby="ignored-phrases-help"></textarea>
+                <p id="ignored-phrases-help" class="muted">Hide results containing any phrase in the comment or video title. Case-insensitive, literal matching across all searches and saved matches. Shared by everyone using this archive.</p>
+                <button type="submit">Save ignored phrases</button>
+                <p id="ignored-phrases-status" class="muted" role="status"></p>
+              </form>
+            </details>
           </section>
 
           <section class="tool-panel review-panel">

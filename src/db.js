@@ -5,6 +5,7 @@ import { Worker } from "node:worker_threads";
 import { DATA_DIR, DB_PATH, REGEX_SEARCH_TIMEOUT_MS, YOUTUBE_DAILY_QUOTA_UNITS } from "./config.js";
 import { assertSafeRegexPattern, compileMatchers, findTermMatches, ftsQuery, parseSearchTokens } from "./query.js";
 import { commentUrl, ensureDir, makeExcerpt, nowIso, stableId } from "./utils.js";
+import { searchFilters } from "./search-filters.js";
 
 ensureDir(DATA_DIR);
 
@@ -651,6 +652,31 @@ function normalizeBackfillSettings(patch = {}) {
     lastMessage: String(patch.lastMessage || ""),
     nextChannelIndex: Math.max(0, Math.floor(Number(patch.nextChannelIndex) || 0)),
   };
+}
+
+export function getIgnoredPhrases() {
+  return readJsonSetting("search_ignores", { phrases: [] }).phrases;
+}
+
+export function saveIgnoredPhrases(phrases) {
+  if (!Array.isArray(phrases) || phrases.some((phrase) => typeof phrase !== "string")) {
+    throw Object.assign(new Error("Ignored phrases must be a list of strings."), { statusCode: 400 });
+  }
+  const unique = new Map();
+  for (const phrase of phrases) {
+    const clean = phrase.trim();
+    if (!clean) continue;
+    if (clean.length > 200) {
+      throw Object.assign(new Error("Each ignored phrase is limited to 200 characters."), { statusCode: 400 });
+    }
+    if (!unique.has(clean.toLowerCase())) unique.set(clean.toLowerCase(), clean);
+  }
+  if (unique.size > 100) {
+    throw Object.assign(new Error("The ignore list is limited to 100 phrases."), { statusCode: 400 });
+  }
+  const normalized = [...unique.values()];
+  writeJsonSetting("search_ignores", { phrases: normalized });
+  return normalized;
 }
 
 function handleUrl(handle) {
@@ -1751,11 +1777,12 @@ function runRegexSearchWorker(payload) {
   });
 }
 
-function videoTitleResults(query, { limit = 100, sort = "date_desc" } = {}) {
+function videoTitleResults(query, { limit = 100, sort = "date_desc", publishedAfter = "" } = {}) {
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];
   const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
   const orderBy = videoTitleOrder(sort);
+  const filters = searchFilters(["v.title"], "v.published_at", { ignoredPhrases: getIgnoredPhrases(), publishedAfter });
 
   const tokens = parseSearchTokens(cleanQuery);
   if (!tokens.length) return [];
@@ -1768,14 +1795,14 @@ function videoTitleResults(query, { limit = 100, sort = "date_desc" } = {}) {
       v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
     FROM videos v
     JOIN channels ch ON ch.id = v.channel_id
-    WHERE ${conditions.join(" AND ")}
+    WHERE ${conditions.join(" AND ")} AND ${filters.sql}
     ORDER BY ${orderBy}
     LIMIT ?
-  `).all(...params, cappedLimit);
+  `).all(...params, ...filters.params, cappedLimit);
   return rows.map((row) => rowToResult(row, tokens));
 }
 
-export function searchComments(query, { regexMode = false, limit = 100, sort = "date_desc" } = {}) {
+export function searchComments(query, { regexMode = false, limit = 100, sort = "date_desc", publishedAfter = "" } = {}) {
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];
   if (regexMode) {
@@ -1783,7 +1810,8 @@ export function searchComments(query, { regexMode = false, limit = 100, sort = "
   }
   const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
   const cleanSort = normalizeSearchSort(sort);
-  const titleResults = videoTitleResults(cleanQuery, { limit: cappedLimit, sort: cleanSort });
+  const titleResults = videoTitleResults(cleanQuery, { limit: cappedLimit, sort: cleanSort, publishedAfter });
+  const filters = searchFilters(["c.text", "v.title"], "c.published_at", { ignoredPhrases: getIgnoredPhrases(), publishedAfter });
 
   const tokens = parseSearchTokens(cleanQuery);
   const rows = db.prepare(`
@@ -1794,22 +1822,24 @@ export function searchComments(query, { regexMode = false, limit = 100, sort = "
     JOIN comments c ON c.rowid = f.rowid
     JOIN videos v ON v.id = c.video_id
     JOIN channels ch ON ch.id = c.channel_id
-    WHERE comment_fts MATCH ?
+    WHERE comment_fts MATCH ? AND ${filters.sql}
     ORDER BY ${commentSearchOrder(cleanSort)}
     LIMIT ?
-  `).all(ftsQuery(cleanQuery), cappedLimit);
+  `).all(ftsQuery(cleanQuery), ...filters.params, cappedLimit);
   return sortSearchResults([...titleResults, ...rows.map((row) => rowToResult(row, tokens))], cleanSort)
     .slice(0, cappedLimit);
 }
 
-export async function searchCommentsAsync(query, { regexMode = false, limit = 100, sort = "date_desc" } = {}) {
-  if (!regexMode) return searchComments(query, { regexMode: false, limit, sort });
+export async function searchCommentsAsync(query, { regexMode = false, limit = 100, sort = "date_desc", publishedAfter = "" } = {}) {
+  if (!regexMode) return searchComments(query, { regexMode: false, limit, sort, publishedAfter });
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];
   assertSafeRegexPattern(cleanQuery);
   const cappedLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
   const workerResult = await runRegexSearchWorker({
     action: "search",
+    ignoredPhrases: getIgnoredPhrases(),
+    publishedAfter,
     query: cleanQuery,
     limit: cappedLimit,
     sort: normalizeSearchSort(sort),
@@ -1821,7 +1851,7 @@ export async function searchCommentsAsync(query, { regexMode = false, limit = 10
   return sortSearchResults(results, workerResult.sort).slice(0, cappedLimit);
 }
 
-export function searchMatchSet({ terms = [], matchMode = "any", regexMode = false, limit = 100 } = {}) {
+export function searchMatchSet({ terms = [], matchMode = "any", regexMode = false, limit = 100, publishedAfter = "" } = {}) {
   const cleanTerms = uniqueTerms(terms);
   if (!cleanTerms.length) return [];
   if (cleanTerms.length > 100) throw new Error("Match sets are limited to 100 terms.");
@@ -1835,6 +1865,9 @@ export function searchMatchSet({ terms = [], matchMode = "any", regexMode = fals
   const params = cleanTerms.map((term) => `%${escapeLike(term).toLowerCase()}%`);
   const commentConditions = cleanTerms.map(() => "LOWER(c.text) LIKE ? ESCAPE '\\'").join(joiner);
   const titleConditions = cleanTerms.map(() => "LOWER(v.title) LIKE ? ESCAPE '\\'").join(joiner);
+  const filters = { ignoredPhrases: getIgnoredPhrases(), publishedAfter };
+  const commentFilters = searchFilters(["c.text", "v.title"], "c.published_at", filters);
+  const titleFilters = searchFilters(["v.title"], "v.published_at", filters);
   const commentRows = db.prepare(`
     SELECT
       'comment' AS match_scope, c.id AS comment_id, c.video_id, c.channel_id,
@@ -1843,10 +1876,10 @@ export function searchMatchSet({ terms = [], matchMode = "any", regexMode = fals
     FROM comments c
     JOIN videos v ON v.id = c.video_id
     JOIN channels ch ON ch.id = c.channel_id
-    WHERE ${commentConditions}
+    WHERE (${commentConditions}) AND ${commentFilters.sql}
     ORDER BY COALESCE(c.published_at, c.fetched_at) DESC, c.id ASC
     LIMIT ?
-  `).all(...params, cappedLimit);
+  `).all(...params, ...commentFilters.params, cappedLimit);
   const titleRows = db.prepare(`
     SELECT
       'title' AS match_scope, NULL AS comment_id, v.id AS video_id,
@@ -1854,10 +1887,10 @@ export function searchMatchSet({ terms = [], matchMode = "any", regexMode = fals
       v.view_count, v.published_at, v.title AS video_title, ch.title AS channel_title
     FROM videos v
     JOIN channels ch ON ch.id = v.channel_id
-    WHERE ${titleConditions}
+    WHERE (${titleConditions}) AND ${titleFilters.sql}
     ORDER BY COALESCE(v.published_at, v.updated_at) DESC, v.id ASC
     LIMIT ?
-  `).all(...params, cappedLimit);
+  `).all(...params, ...titleFilters.params, cappedLimit);
 
   const results = [...commentRows, ...titleRows]
     .map((row) => ({ row, matchedTerms: findTermMatches(row.text || "", matchers) }))
@@ -1883,6 +1916,8 @@ export async function searchMatchSetAsync(options = {}) {
   const cappedLimit = Math.max(1, Math.min(Number(options.limit) || 100, 1000));
   const workerResult = await runRegexSearchWorker({
     action: "match-set",
+    ignoredPhrases: getIgnoredPhrases(),
+    publishedAfter: options.publishedAfter || "",
     terms: cleanTerms,
     matchMode: normalizeMatchMode(options.matchMode),
     limit: cappedLimit,
@@ -1894,7 +1929,7 @@ export async function searchMatchSetAsync(options = {}) {
   return sortSearchResults(results, workerResult.sort).slice(0, cappedLimit);
 }
 
-export function listMatches({ runId = "", term = "", limit = 100, uniqueComments = false, userId = "" } = {}) {
+export function listMatches({ runId = "", term = "", limit = 100, uniqueComments = false, userId = "", publishedAfter = "" } = {}) {
   const rawLimit = Number(limit);
   const hasLimit = rawLimit !== 0;
   const cappedLimit = Math.max(1, Math.min(rawLimit || 100, 500));
@@ -1915,9 +1950,12 @@ export function listMatches({ runId = "", term = "", limit = 100, uniqueComments
     params.push(term);
   }
 
-  const whereClause = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  const filters = { ignoredPhrases: getIgnoredPhrases(), publishedAfter };
+  const commentFilters = searchFilters(["c.text", "v.title"], "c.published_at", filters);
+  const titleFilters = searchFilters(["v.title"], "v.published_at", filters);
+  const whereClause = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "WHERE 1=1";
   const limitClause = hasLimit ? "LIMIT ?" : "";
-  if (hasLimit) params.push(cappedLimit);
+  const limitParams = hasLimit ? [cappedLimit] : [];
 
   const commentRows = db.prepare(`
     SELECT
@@ -1930,10 +1968,10 @@ export function listMatches({ runId = "", term = "", limit = 100, uniqueComments
     JOIN comments c ON c.id = m.comment_id
     JOIN videos v ON v.id = c.video_id
     JOIN channels ch ON ch.id = c.channel_id
-    ${whereClause}
+    ${whereClause} AND ${commentFilters.sql}
     ORDER BY m.created_at DESC
     ${limitClause}
-  `).all(...params);
+  `).all(...params, ...commentFilters.params, ...limitParams);
   const videoRows = db.prepare(`
     SELECT
       'title' AS match_scope, vm.created_at,
@@ -1944,10 +1982,10 @@ export function listMatches({ runId = "", term = "", limit = 100, uniqueComments
     JOIN search_runs sr ON sr.id = vm.run_id
     JOIN videos v ON v.id = vm.video_id
     JOIN channels ch ON ch.id = v.channel_id
-    ${whereClause.replaceAll("m.", "vm.")}
+    ${whereClause.replaceAll("m.", "vm.")} AND ${titleFilters.sql}
     ORDER BY vm.created_at DESC
     ${limitClause}
-  `).all(...params);
+  `).all(...params, ...titleFilters.params, ...limitParams);
   const rows = [...commentRows, ...videoRows]
     .sort((left, right) => String(right.created_at || "").localeCompare(String(left.created_at || "")));
   const limitedRows = hasLimit ? rows.slice(0, cappedLimit) : rows;
@@ -2026,6 +2064,10 @@ export function stats() {
     comments: one("SELECT count(*) AS count FROM comments").count,
     matches: one("SELECT (SELECT count(*) FROM matches) + (SELECT count(*) FROM video_matches) AS count").count,
     runs: one("SELECT count(*) AS count FROM search_runs").count,
+    last_synced_at: one(`
+      SELECT MAX(completed_at) AS completed_at FROM search_runs
+      WHERE status IN ('complete', 'quota-paused')
+    `).completed_at,
   };
 }
 

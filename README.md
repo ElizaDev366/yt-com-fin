@@ -115,6 +115,16 @@ npm run search -- --sort likes_desc "certificate signing request"
 npm run search -- --regex "upload\\s+csr|certificate.*request"
 ```
 
+The web UI offers **All time**, **Last week**, **Last month**, and **Last year**
+filters based on publication dates (rolling 7, 30, and 365 days). The selected
+period also applies to saved matches and match sets.
+
+Expand **Ignored phrases** under the search box to save a global ignore list,
+one literal phrase per line. Results containing any phrase in their comment or
+video title are hidden, regardless of capitalization. This list is shared across
+the archive and applies to regular searches, regex searches, and saved matches.
+Removing a phrase restores those results without needing to sync again.
+
 The web UI defaults local search results to newest first, and can also sort by
 relevance, oldest, most likes, or most video views. Video view counts are stored
 when future sync and backfill runs refresh YouTube video statistics.

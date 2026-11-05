@@ -873,6 +873,12 @@ select {
   font-weight: 700;
 }
 
+.brand .last-updated {
+  font-size: 0.78rem;
+  font-weight: 400;
+  margin-top: 4px;
+}
+
 .status-grid {
   grid-template-columns: repeat(4, minmax(76px, 1fr));
 }
@@ -1007,6 +1013,32 @@ select {
 
 #search-sort {
   flex-basis: 132px;
+}
+
+#search-period {
+  flex: 0 0 142px;
+}
+
+.search-row input[type="search"] {
+  min-width: 0;
+}
+
+.ignore-settings {
+  margin-top: 12px;
+  font-size: 0.85rem;
+}
+
+.ignore-settings summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.ignore-settings form {
+  margin-top: 12px;
+}
+
+.ignore-settings p {
+  line-height: 1.5;
 }
 
 .check-row.compact {
@@ -1216,7 +1248,8 @@ select {
     padding: 8px;
   }
 
-  #search-sort {
+  #search-sort,
+  #search-period {
     flex-basis: auto;
   }
 

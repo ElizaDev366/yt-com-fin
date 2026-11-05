@@ -15,6 +15,7 @@ let termSets = [];
 let activeTermSetId = readUiPreference(ACTIVE_TERM_SET_STORAGE_KEY);
 let lastSavedChannelText = "";
 let activeReviewFilter = "all";
+let activeResultsRequest = { path: "/api/matches?limit=50", title: "Recent Matches" };
 let currentResultsState = {
   results: [],
   title: "Recent Matches",
@@ -311,6 +312,14 @@ async function refreshStats() {
   $("#stat-videos").textContent = formatNumber(stats.videos);
   $("#stat-comments").textContent = formatNumber(stats.comments);
   $("#stat-matches").textContent = formatNumber(stats.matches);
+  const lastUpdated = $("#last-updated");
+  if (stats.last_synced_at) {
+    lastUpdated.dateTime = stats.last_synced_at;
+    lastUpdated.textContent = formatDate(stats.last_synced_at);
+  } else {
+    lastUpdated.removeAttribute("datetime");
+    lastUpdated.textContent = "Never synced";
+  }
   setStatus(`${formatNumber(stats.comments)} cached comments`);
 }
 
@@ -780,24 +789,40 @@ function renderResults(results, title = "Recent Matches", highlightTerms = [], {
 async function showTermMatches(term) {
   const cleanTerm = String(term || "").trim();
   if (!cleanTerm) return;
-  const payload = await fetchJson(`/api/matches?term=${encodeURIComponent(cleanTerm)}&limit=0&unique=true`);
-  const matches = payload.matches || [];
-  renderResults(matches, `Matches: ${cleanTerm}`, [cleanTerm], { feedbackQuery: cleanTerm });
+  const matches = await loadResults({
+    path: `/api/matches?term=${encodeURIComponent(cleanTerm)}&limit=0&unique=true`,
+    title: `Matches: ${cleanTerm}`, highlightTerms: [cleanTerm], feedbackQuery: cleanTerm,
+  });
   setStatus(`${formatNumber(matches.length)} cached match${matches.length === 1 ? "" : "es"} for "${cleanTerm}"`);
 }
 
 async function showActiveTermSetMatches() {
   const set = activeTermSet();
   if (!set) return;
-  const payload = await fetchJson(`/api/match-set-results?set_id=${encodeURIComponent(set.id)}&limit=500`);
-  const results = payload.results || [];
-  renderResults(results, `Set: ${set.name}`, activeTerms());
+  const results = await loadResults({
+    path: `/api/match-set-results?set_id=${encodeURIComponent(set.id)}&limit=500`,
+    title: `Set: ${set.name}`, highlightTerms: activeTerms(),
+  });
   setStatus(`${formatNumber(results.length)} cached result${results.length === 1 ? "" : "s"} for "${set.name}"`);
 }
 
 async function refreshMatches() {
-  const payload = await fetchJson("/api/matches?limit=50");
-  renderResults(payload.matches || [], "Recent Matches");
+  await loadResults({ path: "/api/matches?limit=50", title: "Recent Matches" });
+}
+
+async function loadResults(request = activeResultsRequest) {
+  const { path, title, highlightTerms = [], feedbackQuery = "" } = request;
+  const payload = await fetchJson(`${path}&period=${encodeURIComponent($("#search-period").value)}`);
+  const results = payload.results || payload.matches || [];
+  activeResultsRequest = request;
+  renderResults(results, title, highlightTerms, { feedbackQuery });
+  return results;
+}
+
+async function refreshIgnoredPhrases() {
+  const payload = await fetchJson("/api/ignored-phrases");
+  $("#ignored-phrases").value = payload.phrases.join("\n");
+  $("#ignored-phrase-count").textContent = `(${payload.phrases.length})`;
 }
 
 async function refreshRuns() {
@@ -813,8 +838,11 @@ async function refreshRuns() {
     detail.textContent = `${formatDate(run.started_at)} · ${runKind} · ${formatNumber(run.comments_scanned)} comments`;
     item.append(status, detail);
     item.addEventListener("click", async () => {
-      const matches = await fetchJson(`/api/matches?run_id=${encodeURIComponent(run.id)}&limit=100`);
-      renderResults(matches.matches || [], `Run Matches`);
+      try {
+        await loadResults({ path: `/api/matches?run_id=${encodeURIComponent(run.id)}&limit=100`, title: "Run Matches" });
+      } catch (error) {
+        setStatus(error.message);
+      }
     });
     list.appendChild(item);
   }
@@ -829,6 +857,7 @@ async function refreshAll() {
   }
   const refreshTasks = [
     refreshStats(),
+    refreshIgnoredPhrases(),
     refreshQuota(),
     refreshChannels(),
     refreshRuns(),
@@ -911,13 +940,41 @@ $("#search-form").addEventListener("submit", async (event) => {
   if (!query) return;
   try {
     const sort = $("#search-sort").value || "date_desc";
-    const payload = await fetchJson(
-      `/api/search?q=${encodeURIComponent(query)}&regex_mode=${$("#search-regex").checked}&sort=${encodeURIComponent(sort)}&limit=100`,
-    );
-    renderResults(payload.results || [], "Search Results", [query], { feedbackQuery: query });
+    await loadResults({
+      path: `/api/search?q=${encodeURIComponent(query)}&regex_mode=${$("#search-regex").checked}&sort=${encodeURIComponent(sort)}&limit=100`,
+      title: "Search Results", highlightTerms: [query], feedbackQuery: query,
+    });
   } catch (error) {
     renderResults([], "Search Error");
     setStatus(error.message);
+  }
+});
+
+$("#search-period").addEventListener("change", () => {
+  loadResults().catch((error) => setStatus(error.message));
+});
+
+$("#ignored-phrases-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button");
+  button.disabled = true;
+  const status = $("#ignored-phrases-status");
+  status.textContent = "Saving…";
+  try {
+    const payload = await fetchJson("/api/ignored-phrases", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ phrases: lines($("#ignored-phrases").value) }),
+    });
+    $("#ignored-phrases").value = payload.phrases.join("\n");
+    $("#ignored-phrase-count").textContent = `(${payload.phrases.length})`;
+    status.textContent = "Saved. Updating results…";
+    await loadResults();
+    status.textContent = "Saved and applied to all searches.";
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
   }
 });
 
